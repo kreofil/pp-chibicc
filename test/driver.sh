@@ -701,6 +701,24 @@ struct EnumSwitch {} enum { on };
 struct EnumSwitch + { struct Payload payload; };
 int main() { return 0; }
 EOF
+for declaration in \
+  'typedef struct Bad {} case { a,b,c; x,y,z; } Bad;' \
+  'typedef struct Bad {} case { default void zero; a,b; } Bad;' \
+  'typedef struct Bad {} case { default zero; void a; } Bad;' \
+  'typedef struct Bad {} case { void a; untyped; } Bad;' \
+  'typedef struct Bad {} case { const a; } Bad;' \
+  'typedef struct Bad {} case {} Bad; Bad + { a };' \
+  'typedef struct Bad {} case {} Bad; Bad + { a,b; };' \
+  'typedef struct Bad {} case {} Bad; Bad + { void a; b,c; };' \
+  'struct Bad {} case { void a; }; struct Bad + { b };'; do
+  expect_fail 'PPC case requires explicit specialization types' <<EOF
+$declaration
+int main(void) { return 0; }
+EOF
+  grep -q 'requires an explicit type' "$tmp/fail.err"
+  check 'PPC case explicit type diagnostic'
+done
+
 expect_fail 'PPC rejects enum feature extension after payload specialization' <<'EOF'
 struct Payload { int x; };
 struct MixedSwitch {} case { struct Payload payload; };

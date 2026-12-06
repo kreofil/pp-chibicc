@@ -30,7 +30,8 @@ struct Switch + { void off; };
 struct TokenKind { int group; } enum { number, plus };
 struct TokenKind + { minus, eof };
 
-struct CaseKind { int group; } case { void first; };
+// Enum assignment semantics are requested explicitly, never inferred from +.
+struct CaseKind { int group; } enum { first };
 struct CaseKind + { second };
 
 typedef struct Light { int line; } enum { red, green } Light;
