@@ -1,7 +1,16 @@
-# PPC extension snapshot 30
+# PPC extension snapshot 31
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+Case generalizations now require an explicit type for every specialization
+declaration, including default and + extensions. Tag-only alternatives use
+void (including comma-separated declarators). Bare-name extensions no longer
+silently convert a case family to enum semantics. Explicit struct-enum
+declarations retain their bare-name lists and enum assignment semantics.
+Migrate old case alternatives to void name; use explicit struct enum if the
+old implicit conversion's assignment semantics were intended. Existing typed
+programs keep their layouts, tag numbering and registration ABI.
 
 PPC calls accept assignment expressions as polymorphic arguments, rather
 than only cast/unary expressions. Unparenthesized conditional expressions,

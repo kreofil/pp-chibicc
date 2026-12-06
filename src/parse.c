@@ -45,6 +45,7 @@ typedef struct {
   bool is_inline;
   bool is_tls;
   bool has_anonymous_record;
+  bool has_type_specifier;
   int align;
 } VarAttr;
 
@@ -520,6 +521,7 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
   Type *ty = ty_int;
   int counter = 0;
   bool is_atomic = false;
+  bool has_atomic_type = false;
   bool is_volatile = false;
 
   while (is_typename(tok)) {
@@ -563,6 +565,7 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     if (equal(tok, "_Atomic")) {
       tok = tok->next;
       if (equal(tok , "(")) {
+        has_atomic_type = true;
         ty = typename(&tok, tok->next);
         tok = skip(tok, ")");
       }
@@ -700,6 +703,9 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
 
     tok = tok->next;
   }
+
+  if (attr)
+    attr->has_type_specifier = counter != 0 || has_atomic_type;
 
   if (is_atomic) {
     ty = copy_type(ty);
@@ -3448,14 +3454,18 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
   check_duplicate_members(&names, ty->members);
 }
 
-static void ppc_spec_members(Token **rest, Token *tok, Type *ty, bool pointers_only) {
+static void ppc_spec_members(Token **rest, Token *tok, Type *ty, bool pointers_only,
+                             bool require_type) {
   Member head = {};
   Member *cur = &head;
   int idx = 0;
 
   while (!equal(tok, "}")) {
+    Token *start = tok;
     VarAttr attr = {};
     Type *basety = declspec(&tok, tok, &attr);
+    if (require_type && !attr.has_type_specifier)
+      error_tok(start, "PPC case specialization requires an explicit type; use void for a tag-only specialization");
     bool first = true;
 
     if (pointers_only && !equal(tok, "*"))
@@ -3494,8 +3504,11 @@ static void ppc_spec_members(Token **rest, Token *tok, Type *ty, bool pointers_o
 static Member *ppc_default_spec_member(Token **rest, Token *tok) {
   tok = skip(tok, "default");
 
+  Token *start = tok;
   VarAttr attr = {};
   Type *basety = declspec(&tok, tok, &attr);
+  if (!attr.has_type_specifier)
+    error_tok(start, "PPC case default specialization requires an explicit type; use void for a tag-only specialization");
 
   Member *mem = calloc(1, sizeof(Member));
   mem->tok = tok;
@@ -3603,10 +3616,6 @@ static void ppc_mark_enum_generalization(Type *base, Token *tok) {
   if (!ppc_specs_are_void(base->ppc_specs))
     error_tok(tok, "PPC enum generalization can only contain void specializations");
   base->is_ppc_enum_generalization = true;
-}
-
-static bool is_ppc_enum_extension_list(Token *tok) {
-  return tok->kind == TK_IDENT && (equal(tok->next, ",") || equal(tok->next, "}"));
 }
 
 static bool tok_eq(Token *a, Token *b) {
@@ -4200,21 +4209,19 @@ static Token *ppc_extend_generalization(Token *tok, Type *base) {
 
   if (base->is_ppc_pointer_generalization) {
     Type tmp = {};
-    ppc_spec_members(&tok, tok, &tmp, true);
+    ppc_spec_members(&tok, tok, &tmp, true, false);
     append_ppc_specs(base, tmp.members);
   } else if (base->is_ppc_union_generalization) {
     if (equal(tok, "default"))
       error_tok(tok, "PPC union generalization cannot have a default specialization");
     Type tmp = {};
-    ppc_spec_members(&tok, tok, &tmp, false);
+    ppc_spec_members(&tok, tok, &tmp, false, false);
     append_ppc_specs(base, tmp.members);
-  } else if (base->is_ppc_enum_generalization || is_ppc_enum_extension_list(tok)) {
-    if (!base->is_ppc_enum_generalization)
-      ppc_mark_enum_generalization(base, tok);
+  } else if (base->is_ppc_enum_generalization) {
     append_ppc_specs(base, ppc_enum_members(&tok, tok));
   } else {
     Type tmp = {};
-    ppc_spec_members(&tok, tok, &tmp, false);
+    ppc_spec_members(&tok, tok, &tmp, false, true);
     append_ppc_specs(base, tmp.members);
   }
   return tok;
@@ -4320,7 +4327,7 @@ static Type *struct_decl(Token **rest, Token *tok) {
       default_spec = ppc_default_spec_member(&tok, tok);
 
     Type tmp = {};
-    ppc_spec_members(&tok, tok, &tmp, false);
+    ppc_spec_members(&tok, tok, &tmp, false, true);
     append_ppc_default_spec(ty, default_spec);
     append_ppc_specs(ty, tmp.members);
   } else if (equal(tok, "enum")) {
@@ -4332,7 +4339,7 @@ static Type *struct_decl(Token **rest, Token *tok) {
     tok = skip(tok->next, "{");
     ppc_mark_pointer_generalization(ty, start);
     Type tmp = {};
-    ppc_spec_members(&tok, tok, &tmp, true);
+    ppc_spec_members(&tok, tok, &tmp, true, false);
     append_ppc_specs(ty, tmp.members);
   } else if (equal(tok, "union")) {
     Token *start = tok;
@@ -4342,7 +4349,7 @@ static Type *struct_decl(Token **rest, Token *tok) {
       error_tok(tok, "PPC union generalization cannot have a default specialization");
 
     Type tmp = {};
-    ppc_spec_members(&tok, tok, &tmp, false);
+    ppc_spec_members(&tok, tok, &tmp, false, false);
     if (!storage.is_present && !equal(tok, "const"))
       error_tok(start, "extensible PPC union generalization requires sizeof storage");
     ppc_mark_union_generalization(ty, start, storage, tmp.members);
