@@ -229,6 +229,64 @@ def check_externals(text):
     return sorted(set(externals))
 
 
+def check_completeness(report):
+    """Prove coverage independently of the static-table size limit.
+
+    A sparse set of registered coordinates is enough: enumerate only the first
+    few gaps in sorted flat indices, never the Cartesian product of the axes.
+    Open/opaque or otherwise untrusted descriptions keep their runtime checks.
+    """
+    checked = []
+    for family in report['functions']:
+        status = family['status']
+        if not family['axes'] or family['excluded_units']:
+            continue
+        if status not in ('resolved', 'incomplete', 'limited'):
+            continue
+        # A limited report has exactly one issue when its only obstacle is
+        # enumeration size. Other issues prevent a completeness proof.
+        if status == 'limited' and len(family['issues']) != 1:
+            continue
+        registrations = family['registrations']
+        definitions = {dispatch.handler_key(h) for h in registrations
+                       if h['symbol'] and h['definition'] and h['ir_definition']}
+        has_default = any(h['coordinates'] is None and dispatch.handler_key(h) in definitions
+                          for h in registrations)
+        if not has_default:
+            extents = [axis['extent'] for axis in family['axes']]
+            covered = set()
+            for handler in registrations:
+                coords = handler['coordinates']
+                if coords is None or dispatch.handler_key(handler) not in definitions:
+                    continue
+                index = 0
+                for coord, extent in zip(coords, extents):
+                    index = index*extent+coord
+                covered.add(index)
+            missing = family['cell_count']-len(covered)
+            if missing:
+                samples, start = [], 0
+                for stop in [*sorted(covered), family['cell_count']]:
+                    for index in range(start, min(stop, start+8-len(samples))):
+                        coords = []
+                        for extent in reversed(extents):
+                            index, coord = divmod(index, extent)
+                            coords.append(coord)
+                        labels = [axis['type']+'.'+axis['alternatives'][coord]
+                                  for axis, coord in zip(family['axes'], reversed(coords))]
+                        samples.append('('+', '.join(labels)+')')
+                    if len(samples) == 8:
+                        break
+                    start = stop+1
+                suffix = '\n  ...' if missing > len(samples) else ''
+                raise ValueError("missing required PPC handlers for '"+family['name']+"': "+
+                                 str(missing)+' of '+str(family['cell_count'])+' combinations\n  '+
+                                 '\n  '.join(samples)+suffix)
+        checked.append(dict(name=family['name'], cell_count=family['cell_count'],
+                            coverage='default' if has_default else 'concrete'))
+    return checked
+
+
 def transform(text, module_path, families, entry, max_cells=4096):
     chosen = {family["name"] for family in families}
     _, descriptors = dispatch.read_module(module_path)
@@ -366,6 +424,7 @@ def main():
                 raise ValueError('input must describe exactly its own translation unit: '+str(path))
             inputs.append(dict(path=str(path), source=next(iter(units)), sha256=hashlib.sha256(raw).hexdigest()))
         raw_report = dispatch.collect(paths, args.max_cells)
+        check_completeness(raw_report)
         requested = set(args.family)
         eligible = {f['name'] for f in raw_report['functions'] if f['axes'] and f['status'] == 'resolved'}
         if requested - eligible:
@@ -386,10 +445,12 @@ def main():
             run(args.llvm_link, '-S', *modules, '-o', linked)
             run(args.llvm_opt, '-passes=verify', '-disable-output', linked)
             report = dispatch.collect([linked], args.max_cells)
+            completeness = check_completeness(report)
             families = [f for f in report['functions'] if f['name'] in chosen]
             if len(families) != len(chosen) or any(f['status'] != 'resolved' for f in families):
                 raise ValueError('linked registry no longer has a unique complete solution')
             text, audit = transform(linked.read_text(), linked, families, args.entry, args.max_cells)
+            audit['completeness_checks'] = completeness
             manifest = dict(schema='ppchibicc.closed-program.v1', entry=args.entry,
                             target=TARGET, datalayout=LAYOUT, inputs=inputs,
                             selected_families=sorted(chosen))

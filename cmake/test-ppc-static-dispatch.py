@@ -274,6 +274,32 @@ StateNested.child state_nested;
             self.freeze(self.base+[extra], 'blocked-'+extra.stem, expected=2,
                         extra=('--family', 'registry_combine'))
 
+    def test_completeness_is_independent_of_static_table_limit(self):
+        folder = self.root/'test/ppc-closed-completeness'
+        inputs = [self.compile_file(folder/(unit+'.c'), 'required-'+unit) for unit in ('main', 'handlers')]
+        output, report = self.freeze(inputs, 'required-limited', extra=('--allow-empty', '--max-cells', '2'))
+        self.assertFalse(report['optimization_applied'])
+        self.assertIn(dict(name='required_pair', cell_count=6, coverage='concrete'), report['audit']['completeness_checks'])
+        self.execute(output, 'required-limited', '')
+        # A missing combination must fail even when the family is not selected.
+        self.freeze(inputs[:1], 'required-missing-limited', expected=2,
+                    extra=('--allow-empty', '--max-cells', '2'))
+
+    def test_large_sparse_required_matrix(self):
+        generic = ', '.join('Huge *x'+str(i) for i in range(40))
+        concrete = ', '.join('Huge.void *x'+str(i) for i in range(40))
+        source = self.compile_text('required-huge',
+            'typedef struct Huge {} enum { one } const Huge;\n'+
+            'int huge<'+generic+'>(void) = 0;\n'+
+            'int huge<'+concrete+'>(void) { return 0; }\n'+
+            'int main(void) { return 0; }\n')
+        report = self.reader.dispatch.collect([source], 2)
+        self.assertEqual('limited', report['functions'][0]['status'])
+        with self.assertRaisesRegex(ValueError, '1099511627775 of 1099511627776 combinations') as error:
+            self.reader.check_completeness(report)
+        self.assertIn('Huge.one', str(error.exception))
+        self.assertEqual(10, len(str(error.exception).splitlines()))  # bounded diagnostic
+
     def test_unknown_native_dependency(self):
         extra = self.compile_text('external', 'int external_user_module(void);\n'
             'int invoke_external(void){return external_user_module();}\n')

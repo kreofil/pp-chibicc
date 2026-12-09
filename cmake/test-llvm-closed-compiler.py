@@ -202,6 +202,78 @@ int main(void) { Open.a x; return choose<&x>() != 17; }
             self.assertIn('choices', report['audit']['static_objects'])
             self.assertTrue(any(r.get('object') == 'volatile_choice' for r in report['audit']['retained_state']))
 
+    def test_required_handlers_are_checked_at_final_build(self):
+        folder = self.root/'test/ppc-closed-completeness'
+        objects = []
+        for unit in ('main', 'handlers'):
+            obj = self.out/('required-'+unit+'.o')
+            run(options.compiler, '--closed-program', '-c', folder/(unit+'.c'), '-o', obj)
+            objects.append(obj)
+        exe = self.out/'required.exe'
+        report = Path(str(exe)+'.closed.json')
+        exe.write_text('previous executable')
+        report.write_text('previous report')
+        error = run(options.compiler, '--closed-program', objects[0], '-o', exe, failure=True)
+        self.assertIn("missing required PPC handlers for 'required_pair': 6 of 6", error.stderr)
+        self.assertIn('(RequiredLeft.origin, RequiredRight.void)', error.stderr)
+        self.assertEqual('previous executable', exe.read_text())
+        self.assertEqual('previous report', report.read_text())
+        for order in (objects, objects[::-1]):
+            run(options.compiler, '--closed-program', '-O2', *order, '-o', exe)
+            run(exe)
+            audit = json.loads(report.read_text())['audit']
+            self.assertIn(dict(name='required_pair', cell_count=6, coverage='concrete'), audit['completeness_checks'])
+
+    def test_missing_zero_and_unreached_combinations(self):
+        folder = self.root/'test/ppc-closed-completeness'
+        original = (folder/'handlers.c').read_text()
+        complete = self.source('required-complete', '#include "types.h"\n'
+            'int required_complete<RequiredRight *right>(void) { return 0; }\n')
+        for name, line, label in (
+                ('zero', 'int required_pair<RequiredLeft.origin *left, RequiredRight.void *right>(void) { return 0; }\n',
+                 '(RequiredLeft.origin, RequiredRight.void)'),
+                ('unreached', 'int required_pair<RequiredLeft.origin *left, RequiredRight.one *right>(void) { return 1; }\n',
+                 '(RequiredLeft.origin, RequiredRight.one)')):
+            self.assertIn(line, original)
+            missing = self.source('required-missing-'+name, original.replace(line, ''))
+            for extra in ((), ('--closed-family=required_complete',)):
+                error = run(options.compiler, '--closed-program', '-I'+str(folder),
+                            folder/'main.c', missing, complete, *extra,
+                            '-o', self.out/('required-missing-'+name+'.exe'), failure=True)
+                self.assertIn("missing required PPC handlers for 'required_pair': 1 of 6", error.stderr)
+                self.assertIn(label, error.stderr)
+        single = self.source('required-single', '''
+typedef struct RequiredSingle {} enum { one } const RequiredSingle;
+int required_single<RequiredSingle *x>(void) = 0;
+int required_single<RequiredSingle.one *x>(void) { return 1; }
+int main(void) { return 0; }
+''')
+        error = run(options.compiler, '--closed-program', '-S', '-emit-llvm', single,
+                    '-o', self.out/'required-single.ll', failure=True)
+        self.assertIn('(RequiredSingle.void)', error.stderr)
+
+    def test_late_default_and_opaque_required_family(self):
+        folder = self.root/'test/ppc-closed-completeness'
+        default = self.source('required-default', '#include "types.h"\n'
+            'int required_pair<RequiredLeft *left, RequiredRight *right>(void) { return 12; }\n')
+        exe = self.out/'required-default.exe'
+        for order in ((folder/'main.c', default), (default, folder/'main.c')):
+            run(options.compiler, '--closed-program', '-I'+str(folder), *order, '-o', exe)
+            run(exe)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertIn(dict(name='required_pair', cell_count=6, coverage='default'), report['audit']['completeness_checks'])
+        opaque = self.source('required-opaque', '''
+struct RequiredLeft; struct RequiredRight;
+int required_pair<struct RequiredLeft *left, struct RequiredRight *right>(void) = 0;
+''')
+        run(options.compiler, '--closed-program', folder/'main.c', opaque, '-o', exe)
+        report = json.loads(Path(str(exe)+'.closed.json').read_text())
+        self.assertFalse(report['audit']['completeness_checks'])
+        self.assertEqual('blocked', report['unselected_families'][0]['status'])
+        error = run(options.compiler, '--closed-program', '--closed-family=required_pair',
+                    folder/'main.c', opaque, '-o', exe, failure=True)
+        self.assertIn('not fully closed and resolved', error.stderr)
+
     def test_bool_keywords(self):
         for name, expected in (('bool-keywords', 'bool keywords OK\n'),
                                ('ppc-bool', 'PPC bool OK\n')):

@@ -1,7 +1,20 @@
-# PPC extension snapshot 32
+# PPC extension snapshot 33
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+Closed-program compilation rejects missing required handlers when the complete
+closed family is described by the supplied metadata. The check covers tag zero
+and every multimethod coordinate, even unused combinations, and is independent
+of --closed-family selection and the static-table cell limit. Sparse registered
+indices establish coverage without enumerating oversized Cartesian products;
+diagnostics show up to eight missing named combinations. Individual -c units
+remain independently compilable; final build failures preserve previous output
+and report files. A concrete default supplied by any module still covers gaps.
+Open/opaque or inconsistent descriptions keep their existing runtime path;
+--closed-family can require a proof instead. JSON audit completeness_checks
+records successful proofs. Ordinary compilation and the dispatch ABI are
+unchanged.
 
 Closed-program LLVM builds now freeze const-type service state as well as
 dispatch tables. Separate ppchibicc.state.v1 metadata describes type layouts,
