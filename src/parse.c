@@ -6471,9 +6471,8 @@ PpcDispatchInfo *ppc_dispatch_info(void) {
     for (int i = 0; i < family->ppc_param_count; i++)
       if (!family->base_tys[i]->is_ppc_const_generalization)
         tail->all_closed = false;
-    if (!tail->all_closed)
-      continue;
     tail->table = family->table_var;
+    tail->fallback = family->default_fn;
     tail->function_ty = ppc_generic_func_type(family);
     tail->bases = family->base_tys;
     tail->arity = family->ppc_param_count;

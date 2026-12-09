@@ -123,7 +123,8 @@ class StaticDispatchTests(unittest.TestCase):
         for index, order in enumerate(itertools.permutations(inputs)):
             output, report = self.freeze(order, 'state-order-'+str(index), extra=('--allow-empty',))
             self.assertTrue(report['state_optimization_applied'])
-            self.assertFalse(report['optimization_applied'])  # opaque dispatch still uses runtime
+            self.assertTrue(report['optimization_applied'])
+            self.assertEqual(['state_get'], report['selected_families'])
             audit = report['audit']
             self.assertEqual(['StateChoice', 'StateDefault', 'StateEmpty', 'StateEnum', 'StatePointer', 'StateUnion'], audit['static_types'])
             self.assertIn('shared_choice', audit['static_objects'])
@@ -249,7 +250,7 @@ StateNested.child state_nested;
                       for i, source in enumerate(sources)]
             output, report = self.freeze(inputs, 'multi-'+mode)
             self.assertIn('multi_late', report['selected_families'])
-            self.assertNotIn('multi_remote', report['selected_families'])
+            self.assertIn('multi_remote', report['selected_families'])
             self.assertNotIn('multi_open_left', report['selected_families'])
             self.assertTrue({4, 6, 12, 24} <= {f['cell_count'] for f in report['functions']})
             for level in (0, 2):
@@ -270,9 +271,11 @@ StateNested.child state_nested;
             'int registry_combine<struct RegistryLeft*a,struct RegistryRight*b>(int x)=0;\n')
         override = self.compile_text('private', '#include "api.h"\n'
             'static int registry_combine<RegistryLeft.one*a,RegistryRight.two*b>(int x){return 900+x;}\n')
-        for extra in (opaque, override):
-            self.freeze(self.base+[extra], 'blocked-'+extra.stem, expected=2,
-                        extra=('--family', 'registry_combine'))
+        output, report = self.freeze(self.base+[opaque], 'resolved-opaque', extra=('--family', 'registry_combine'))
+        self.assertTrue(any(r['name'] == 'registry_combine' for r in report['audit']['opaque_resolutions']))
+        self.execute(output, 'resolved-opaque', 'closed registry OK\n')
+        self.freeze(self.base+[override], 'blocked-private', expected=2,
+                    extra=('--family', 'registry_combine'))
 
     def test_completeness_is_independent_of_static_table_limit(self):
         folder = self.root/'test/ppc-closed-completeness'
@@ -299,6 +302,111 @@ StateNested.child state_nested;
             self.reader.check_completeness(report)
         self.assertIn('Huge.one', str(error.exception))
         self.assertEqual(10, len(str(error.exception).splitlines()))  # bounded diagnostic
+
+    @classmethod
+    def opaque_inputs(cls, stem, mode='runtime'):
+        folder = cls.root/'test/ppc-closed-completeness'
+        return [cls.compile_file(folder/(unit+'.c'), stem+'-'+unit, mode)
+                for unit in ('opaque-main', 'handlers', 'opaque')]
+
+    def test_opaque_registry_all_module_orders(self):
+        for mode in ('runtime', 'table', 'switch'):
+            inputs = self.opaque_inputs('opaque-'+mode, mode)
+            for index, order in enumerate(itertools.permutations(inputs)):
+                stem = 'opaque-'+mode+'-order-'+str(index)
+                output, report = self.freeze(order, stem, extra=('--family', 'required_pair'))
+                self.assertEqual(['required_pair'], report['selected_families'])
+                self.assertTrue(all(r['static_state'] for r in report['audit']['opaque_resolutions']))
+                text = output.read_text()
+                self.assertNotIn('@llvm.global_ctors', text)
+                self.assertNotIn('@llvm.global_dtors', text)
+                self.assertNotIn('__ppc_ctor_361_fill', text)
+                self.execute(output, stem, 'opaque registry OK\n')
+
+    def test_opaque_default_with_types_only_module(self):
+        types = self.compile_text('opaque-types-only', '''
+typedef struct RequiredLeft {} case { default void origin; void one; } const RequiredLeft;
+typedef struct RequiredRight {} enum { one, two } const RequiredRight;
+''')
+        self.assertFalse(self.reader.dispatch.read_module(types)[1])
+        default = self.compile_text('opaque-default-definition', '''
+struct RequiredLeft; struct RequiredRight;
+int required_pair<struct RequiredLeft *left, struct RequiredRight *right>(void) { return 12; }
+''')
+        client = self.compile_text('opaque-types-client', '''
+struct RequiredLeft; struct RequiredRight;
+int required_pair<struct RequiredLeft *left, struct RequiredRight *right>(void) = 0;
+int main(void) { return required_pair<get_spec_ptr(struct RequiredLeft, 1),
+                                    get_spec_ptr(struct RequiredRight, 2)>() != 12; }
+''')
+        for index, order in enumerate(itertools.permutations((types, default, client))):
+            stem = 'opaque-types-order-'+str(index)
+            output, report = self.freeze(order, stem, extra=('--family', 'required_pair'))
+            self.assertEqual(2, len(report['audit']['opaque_resolutions']))
+            self.assertIn(dict(name='required_pair', cell_count=6, coverage='default'), report['audit']['completeness_checks'])
+            self.execute(output, stem, '')
+
+    def test_opaque_missing_handlers_limits_and_legacy_metadata(self):
+        inputs = self.opaque_inputs('opaque-missing')
+        for extra in (('--allow-empty',), ('--allow-empty', '--max-cells', '2')):
+            self.freeze([inputs[0], inputs[2]], 'opaque-incomplete', expected=2, extra=extra)
+        text = inputs[2].read_text()
+        root = re.search(r'^!ppchibicc\.registry = !\{([^\n]*)\}\n', text, re.M)
+        self.assertIsNotNone(root)
+        ids = set(re.findall(r'!(\d+)', root[1]))
+        text = text[:root.start()]+text[root.end():]
+        text = re.sub(r'^!(\d+) = [^\n]*\n', lambda m: '' if m[1] in ids else m[0], text, flags=re.M)
+        inputs[2].write_text(text)
+        output, report = self.freeze(inputs, 'opaque-legacy-result', extra=('--allow-empty',))
+        self.assertFalse(report['optimization_applied'])
+        self.assertFalse(report['audit']['opaque_resolutions'])
+        self.execute(output, 'opaque-legacy-result', 'opaque registry OK\n')
+
+    def test_opaque_mutable_state_and_initializer_audit(self):
+        inputs = self.opaque_inputs('opaque-audit')
+        escape = self.compile_text('opaque-count-escape', '''
+extern int __ppc_RequiredRight_count;
+int *opaque_count_escape(void) { return &__ppc_RequiredRight_count; }
+''')
+        output, report = self.freeze([*inputs, escape], 'opaque-escape-result', extra=('--allow-empty',))
+        self.assertFalse(report['optimization_applied'])
+        self.assertTrue(any(not r['static_state'] for r in report['audit']['opaque_resolutions']))
+        self.execute(output, 'opaque-escape-result', 'opaque registry OK\n')
+        self.freeze([*inputs, escape], 'opaque-escape-required', expected=2, extra=('--family', 'required_pair'))
+        original = inputs[2].read_text()
+        runtime = next(self.reader.dispatch.fields(row) for row in re.findall(r'^!\d+ = !\{([^\n]*)\}$', original, re.M)
+                       if '!"ppchibicc.registry.v1", !"runtime"' in row and '!"allocate"' in row)
+        body = self.reader.functions(original)[runtime[5][1]]['body']
+        variants = [original.replace(body, body.replace('"entry":\n',
+                    '"entry":\n  store i32 1, ptr @opaque_side_effect, align 4\n', 1))+
+                    '\n@opaque_side_effect = global i32 0, align 4\n',
+                    original.replace('i32 361, ptr ', 'i32 362, ptr '),
+                    original.replace('ppchibicc.registry.v1', 'ppchibicc.registry.v999')]
+        for index, text in enumerate(variants):
+            path = self.out/('opaque-invalid-'+str(index)+'.ll')
+            path.write_text(text)
+            self.freeze([*inputs[:2], path], 'opaque-audit-blocked-'+str(index), expected=2)
+
+    def test_opaque_unknown_layout_and_incompatible_abi(self):
+        unknown = self.compile_text('opaque-unknown-layout', '''
+struct Unknown;
+int unknown<struct Unknown *x>(void) { return 42; }
+int main(void) { return 0; }
+''')
+        output, report = self.freeze([unknown], 'opaque-unknown-result', extra=('--allow-empty',))
+        self.assertFalse(report['optimization_applied'])
+        self.assertFalse(report['audit']['opaque_resolutions'])
+        self.assertEqual('excluded', report['unselected_families'][0]['status'])
+        self.execute(output, 'opaque-unknown-result', '')
+        inputs = self.opaque_inputs('opaque-incompatible')
+        source = (self.root/'test/ppc-closed-completeness/opaque.c').read_text()
+        for index, text in enumerate((source.replace('int required_pair<', 'long required_pair<'),
+                                     source.replace('RequiredLeft', 'SwapTemporary')
+                                           .replace('RequiredRight', 'RequiredLeft')
+                                           .replace('SwapTemporary', 'RequiredRight'))):
+            wrong = self.compile_text('opaque-wrong-abi-'+str(index), text)
+            self.freeze([*inputs[:2], wrong], 'opaque-incompatible-'+str(index), expected=2,
+                        extra=('--family', 'required_pair'))
 
     def test_unknown_native_dependency(self):
         extra = self.compile_text('external', 'int external_user_module(void);\n'

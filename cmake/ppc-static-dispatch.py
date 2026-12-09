@@ -33,7 +33,8 @@ LOCAL = re.compile(r'%[-a-zA-Z$._0-9]+')
 FUNCTION = re.compile(r'^define ([^\n]+) \{\n(.*?)^\}\n', re.M | re.S)
 ENTRY = re.compile(r'\{ i32, ptr, ptr \} \{ i32 (\d+), ptr ('+NAME+r'), ptr null \}')
 ROLES = {"allocate": ("ctors", 201), "release": ("dtors", 201),
-         "handler": ("ctors", 301), "default": ("ctors", 301), "check": ("ctors", 351)}
+         "handler": ("ctors", 301), "default": ("ctors", 301), "check": ("ctors", 351),
+         "stub": ("ctors", 361)}
 # A bounded first executable mode: application helpers must be supplied as IR.
 # Dynamic loading APIs and arbitrary native application libraries are excluded.
 C_FUNCTIONS = set("""abort exit _Exit _exit atexit __assert_fail __errno_location
@@ -107,7 +108,7 @@ def initializers(text):
     return arrays
 
 
-def audit_runtime(text, families):
+def audit_runtime(text, families, opaque_runtime):
     fns = functions(text)
     arrays = initializers(text)
     owners = {}
@@ -117,6 +118,8 @@ def audit_runtime(text, families):
             default=int(any(h["coordinates"] is None for h in family["handlers"])),
             check=int(not any(h["coordinates"] is None for h in family["handlers"])))
         actual = Counter(r["role"] for r in family["runtime"])
+        if any(r['symbol'] in opaque_runtime for r in family['runtime']):
+            expected['stub'] = expected.pop('check')
         if actual != +expected:
             raise ValueError("incomplete runtime description for " + family["name"])
         targets = {h["symbol"] for h in family["handlers"]}
@@ -132,10 +135,16 @@ def audit_runtime(text, families):
             if occurrences != [(kind, priority)]:
                 raise ValueError("runtime initializer priority/ownership mismatch: " + name)
             allowed_calls = {"allocate": {"calloc", "dprintf", "abort"}, "release": {"free"},
-                             "check": {"dprintf", "abort"}, "handler": set(), "default": set()}[role]
+                             "check": {"dprintf", "abort"}, "handler": set(), "default": set(), "stub": set()}[role]
+            extra = opaque_runtime.get(name, {})
+            if role == 'stub' and not extra.get('fallback'):
+                raise ValueError('opaque fallback description is missing: '+name)
             for line in fn["body"].splitlines():
                 refs = set(globals_in(line))
                 allowed = targets | {family["table"]} | allowed_calls
+                allowed |= set(extra.get('bindings', []))
+                if role == 'stub':
+                    allowed.add(extra['fallback'])
                 if role in ("allocate", "check"):
                     allowed |= {ref for ref in refs if ref.startswith('.L..')}
                 if not refs <= allowed:
@@ -287,11 +296,137 @@ def check_completeness(report):
     return checked
 
 
-def transform(text, module_path, families, entry, max_cells=4096):
+def resolve_opaque(text, static_types):
+    """Normalize forward registry views against complete const definitions.
+
+    Existing v2 excluded records stay conservative in standalone reports and
+    legacy IR. An explicit complete program can supply the missing layouts.
+    Static state readiness is a separate prerequisite for freezing a table.
+    """
+    root = re.search(r'^!ppchibicc\.registry = !\{([^\n]*)\}\n', text, re.M)
+    if not root:
+        return text, {}, []
+    nodes = dict(re.findall(r'^!(\d+) = !\{([^\n]*)\}$', text, re.M))
+    ids = re.findall(r'!(\d+)', root[1])
+    if len(ids) != len(set(ids)) or re.sub(r'!\d+|[\s,]', '', root[1]):
+        raise ValueError('invalid registry metadata root')
+    shapes = {'family': 'string string string string string i32 ptr',
+              'axis': 'string string string string i32 string ptr',
+              'handler': 'string string string string string ptr i1 i1',
+              'runtime': 'string string string string string ptr',
+              'fallback': 'string string string string ptr'}
+    groups = {}
+    for ident in ids:
+        if ident not in nodes:
+            raise ValueError('missing registry metadata node')
+        fields = dispatch.fields(nodes[ident])
+        if len(fields) < 2 or fields[0] != ('string', 'ppchibicc.registry.v1') or fields[1][1] not in shapes:
+            raise ValueError('unsupported registry metadata')
+        values = dispatch.values(fields, shapes[fields[1][1]])
+        groups.setdefault((values[2], values[3]), []).append((ident, fields, values))
+    described_types = {}
+    for _, row in state.records(text, argparse.Namespace(dispatch=dispatch)):
+        if row[1] == 'type':
+            described_types.setdefault(row[3], []).append(row)
+    closed = {}
+    for name, rows in described_types.items():
+        complete = [row for row in rows if row[4] != 'opaque' and row[5]]
+        if complete:
+            row = complete[0]
+            labels = {}
+            for part in row[9].split(';'):
+                bits = part.split(':')
+                if len(bits) < 2 or not bits[0].isdigit():
+                    raise ValueError('invalid closed specialization labels: '+name)
+                index = int(bits[0])
+                if index in labels and labels[index] != bits[1]:
+                    raise ValueError('conflicting closed specialization labels: '+name)
+                labels[index] = bits[1]
+            if set(labels) != set(range(row[6])) or row[4] not in ('case', 'enum', 'nullptr', 'union'):
+                raise ValueError('incomplete closed specialization labels: '+name)
+            closed[name] = (row, labels, {r[10] for r in rows if r[10]})
+    records = metadata(text)
+    exclusions = {(r[2][1], r[3][1]): ident for ident, r in records if r[1] == ('string', 'excluded')}
+    units = {r[2][1] for _, r in records if r[1] == ('string', 'unit')}
+    drop_dispatch, drop_registry, additions, opaque_runtime, resolved = set(), set(), [], {}, []
+    next_id = 1+max(map(int, nodes), default=-1)
+
+    def emit(fields):
+        nonlocal next_id
+        operands = []
+        for kind, value in fields:
+            if kind == 'string':
+                escaped = ''.join(chr(b) if 32 <= b < 127 and b not in (34, 92) else '\\%02X' % b
+                                  for b in value.encode('utf-8'))
+                operands.append('!"'+escaped+'"')
+            elif kind == 'ptr':
+                operands.append('ptr '+(quoted(value) if value else 'null'))
+            else:
+                operands.append(kind+' '+str(value))
+        additions.append((str(next_id), '!'+str(next_id)+' = !{'+', '.join(operands)+'}\n'))
+        next_id += 1
+
+    for key, rows in sorted(groups.items()):
+        source, name = key
+        if source not in units or key not in exclusions:
+            raise ValueError('registry has no matching excluded view: '+name)
+        headers = [r for _, _, r in rows if r[1] == 'family']
+        if len(headers) != 1 or headers[0][5] < 1 or not headers[0][6]:
+            raise ValueError('invalid registry family: '+name)
+        arity = headers[0][5]
+        axes = [r for _, _, r in rows if r[1] == 'axis']
+        if len(axes) != arity or {r[4] for r in axes} != set(range(arity)):
+            raise ValueError('incomplete registry axes: '+name)
+        if any(axis[5] not in closed or not any(r[2] == source for r in described_types[axis[5]]) for axis in axes):
+            continue
+        bindings = set()
+        for axis in axes:
+            if axis[6] not in closed[axis[5]][2]:
+                raise ValueError('registry count binding disagrees with closed type: '+name)
+            bindings.add(axis[6])
+        fallbacks = [r[4] for _, _, r in rows if r[1] == 'fallback']
+        if len(fallbacks) > 1:
+            raise ValueError('duplicate registry fallback: '+name)
+        for ident, fields, row in rows:
+            drop_registry.add(ident)
+            kind = row[1]
+            if kind == 'fallback':
+                continue
+            if kind == 'axis':
+                ty, labels, _ = closed[row[5]]
+                prefix = [('string', 'ppchibicc.dispatch.v2'), *fields[1:5]]
+                emit(prefix+[('string', row[5]), ('string', ty[4]), ('i32', ty[6]),
+                             ('i32', ty[7]), ('i32', ty[8]),
+                             ('string', ';'.join(str(i)+':'+labels[i] for i in range(ty[6])))])
+            else:
+                if kind == 'runtime':
+                    if row[4] not in ROLES or not row[5] or row[5] in opaque_runtime:
+                        raise ValueError('invalid opaque runtime ownership: '+name)
+                    opaque_runtime[row[5]] = dict(bindings=sorted(bindings), fallback=fallbacks[0] if fallbacks else None)
+                emit([('string', 'ppchibicc.dispatch.v2'), *fields[1:]])
+        drop_dispatch.add(exclusions[key])
+        resolved.append(dict(source=source, name=name,
+                             types=[r[5] for r in sorted(axes, key=lambda r: r[4])],
+                             static_state=all(r[5] in static_types for r in axes)))
+    edits = []
+    for ident in drop_dispatch | drop_registry:
+        match = re.search('^!'+ident+r' = [^\n]*\n', text, re.M)
+        edits.append((match.start(), match.end(), ''))
+    dispatch_root = re.search(r'^!ppchibicc\.dispatch = !\{[^\n]*\}\n', text, re.M)
+    kept = [ident for ident, _ in records if ident not in drop_dispatch]+[i for i, _ in additions]
+    edits.append((dispatch_root.start(), dispatch_root.end(), '!ppchibicc.dispatch = !{'+', '.join('!'+i for i in kept)+'}\n'))
+    kept = [i for i in ids if i not in drop_registry]
+    edits.append((root.start(), root.end(), '!ppchibicc.registry = !{'+', '.join('!'+i for i in kept)+'}\n' if kept else ''))
+    for start, end, replacement in sorted(edits, reverse=True):
+        text = text[:start]+replacement+text[end:]
+    return text+''.join(line for _, line in additions), opaque_runtime, resolved
+
+
+def transform(text, module_path, families, entry, opaque_runtime=None):
     chosen = {family["name"] for family in families}
     _, descriptors = dispatch.read_module(module_path)
     selected = [f for f in descriptors if f["name"] in chosen]
-    removed = audit_runtime(text, selected)
+    removed = audit_runtime(text, selected, opaque_runtime or {})
     tables = {family["table"] for family in families}
     audit_uses(text, tables, removed)
     fns = functions(text)
@@ -339,9 +474,8 @@ def transform(text, module_path, families, entry, max_cells=4096):
     edits.append((root.start(), root.end(), '!ppchibicc.dispatch = !{'+', '.join('!'+i for i, _ in records if i not in remove_ids)+'}\n'))
     for start, end, replacement in sorted(edits, reverse=True):
         text = text[:start]+replacement+text[end:]
-    text, state_audit = state.transform(text, globals(), max_cells)
     return text, dict(removed_runtime=sorted(removed), sealed_handlers=sorted(targets),
-                      external_runtime_symbols=externals, **state_audit)
+                      external_runtime_symbols=externals)
 
 
 def run(tool, *args):
@@ -426,14 +560,6 @@ def main():
         raw_report = dispatch.collect(paths, args.max_cells)
         check_completeness(raw_report)
         requested = set(args.family)
-        eligible = {f['name'] for f in raw_report['functions'] if f['axes'] and f['status'] == 'resolved'}
-        if requested - eligible:
-            statuses = {f['name']: f['status'] for f in raw_report['functions']}
-            raise ValueError('requested families are not fully closed and resolved: '+', '.join(
-                name+' ('+statuses.get(name, 'absent')+')' for name in sorted(requested - eligible)))
-        chosen = requested or eligible
-        if not chosen and not args.allow_empty:
-            raise ValueError('no fully closed resolved tables to transform')
         with tempfile.TemporaryDirectory(prefix='ppc-static-') as temporary:
             work = Path(temporary)
             modules = []
@@ -444,13 +570,32 @@ def main():
             linked = work / 'linked.ll'
             run(args.llvm_link, '-S', *modules, '-o', linked)
             run(args.llvm_opt, '-passes=verify', '-disable-output', linked)
+            text, state_audit = state.transform(linked.read_text(), globals(), args.max_cells)
+            text, opaque_runtime, resolutions = resolve_opaque(text, state_audit['static_types'])
+            linked.write_text(text)
+            run(args.llvm_opt, '-passes=verify', '-disable-output', linked)
             report = dispatch.collect([linked], args.max_cells)
             completeness = check_completeness(report)
+            unsealed = {r['name'] for r in resolutions if not r['static_state']}
+            for family in report['functions']:
+                if family['name'] in unsealed and family['status'] == 'resolved':
+                    family['status'] = 'blocked'
+                    family['issues'].append('opaque service state could not be frozen')
+            eligible = {f['name'] for f in report['functions'] if f['axes'] and f['status'] == 'resolved'}
+            if requested - eligible:
+                statuses = {f['name']: f['status'] for f in report['functions']}
+                raise ValueError('requested families are not fully closed and resolved: '+', '.join(
+                    name+' ('+statuses.get(name, 'absent')+')' for name in sorted(requested - eligible)))
+            chosen = requested or eligible
+            if not chosen and not args.allow_empty:
+                raise ValueError('no fully closed resolved tables to transform')
             families = [f for f in report['functions'] if f['name'] in chosen]
             if len(families) != len(chosen) or any(f['status'] != 'resolved' for f in families):
                 raise ValueError('linked registry no longer has a unique complete solution')
-            text, audit = transform(linked.read_text(), linked, families, args.entry, args.max_cells)
+            text, audit = transform(text, linked, families, args.entry, opaque_runtime)
+            audit.update(state_audit)
             audit['completeness_checks'] = completeness
+            audit['opaque_resolutions'] = resolutions
             manifest = dict(schema='ppchibicc.closed-program.v1', entry=args.entry,
                             target=TARGET, datalayout=LAYOUT, inputs=inputs,
                             selected_families=sorted(chosen))
@@ -467,7 +612,7 @@ def main():
                           manifest_sha256=manifest_sha, output_sha256=hashlib.sha256(text.encode()).hexdigest(),
                           llvm_major=versions[0], functions=families, audit=audit,
                           unselected_families=[dict(name=f['name'], status=f['status'], issues=f['issues'])
-                              for f in raw_report['functions'] if f['name'] not in chosen])
+                              for f in report['functions'] if f['name'] not in chosen])
             data = json.dumps(result, ensure_ascii=False, indent=2)+'\n'
             atomic_outputs([(args.output, text), (report_path, data)])
         if not args.quiet:

@@ -1,7 +1,22 @@
-# PPC extension snapshot 33
+# PPC extension snapshot 34
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+Forward PPC declarations can participate in static closed-program dispatch.
+The optional ppchibicc.registry.v1 metadata retains family signatures, type
+identities/count bindings, handler registrations, runtime functions and error
+fallback targets for non-closed views. After linking, the closed-program pass
+matches opaque views to compatible complete const definitions in state metadata,
+even when the defining module contains no PPC functions. Required-handler
+coverage is then checked across all views. Static dispatch additionally requires
+the participating service state to be frozen; writable/escaping bindings retain
+runtime dispatch. Audited opaque allocators and error-stub initializers can be
+removed, but an error stub never counts as a concrete/default implementation.
+JSON audit opaque_resolutions lists resolved views and static_state readiness.
+Standalone reports remain conservative. Genuine open types, unknown layouts
+and legacy IR without registry metadata keep their prior behavior. No numeric
+encoding, registration ABI, ordinary code generation or CLI option changes.
 
 Closed-program compilation rejects missing required handlers when the complete
 closed family is described by the supplied metadata. The check covers tag zero
@@ -11,7 +26,7 @@ indices establish coverage without enumerating oversized Cartesian products;
 diagnostics show up to eight missing named combinations. Individual -c units
 remain independently compilable; final build failures preserve previous output
 and report files. A concrete default supplied by any module still covers gaps.
-Open/opaque or inconsistent descriptions keep their existing runtime path;
+Unresolved open/opaque or inconsistent descriptions keep their runtime path;
 --closed-family can require a proof instead. JSON audit completeness_checks
 records successful proofs. Ordinary compilation and the dispatch ABI are
 unchanged.

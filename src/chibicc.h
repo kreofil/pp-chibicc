@@ -166,8 +166,8 @@ struct Obj {
   StringArray refs;
 };
 
-// A read-only snapshot for LLVM dispatch metadata. An open/opaque family
-// contributes only its name and all_closed=false, never fixed coordinates.
+// Read-only LLVM metadata snapshot. Non-closed views retain registry details;
+// their coordinates are usable only after resolving all bases as closed.
 typedef struct PpcDispatchHandlerInfo PpcDispatchHandlerInfo;
 struct PpcDispatchHandlerInfo {
   PpcDispatchHandlerInfo *next;
@@ -188,6 +188,7 @@ struct PpcDispatchInfo {
   PpcDispatchInfo *next;
   char *name;
   Obj *table;
+  Obj *fallback;
   Type *function_ty;
   Type **bases;
   int arity;

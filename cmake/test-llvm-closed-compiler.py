@@ -266,14 +266,26 @@ int main(void) { return 0; }
 struct RequiredLeft; struct RequiredRight;
 int required_pair<struct RequiredLeft *left, struct RequiredRight *right>(void) = 0;
 ''')
-        run(options.compiler, '--closed-program', folder/'main.c', opaque, '-o', exe)
-        report = json.loads(Path(str(exe)+'.closed.json').read_text())
-        self.assertFalse(report['audit']['completeness_checks'])
-        self.assertEqual('blocked', report['unselected_families'][0]['status'])
+        error = run(options.compiler, '--closed-program', folder/'main.c', opaque, '-o', exe, failure=True)
+        self.assertIn("missing required PPC handlers for 'required_pair': 6 of 6", error.stderr)
         error = run(options.compiler, '--closed-program', '--closed-family=required_pair',
                     folder/'main.c', opaque, '-o', exe, failure=True)
-        self.assertIn('not fully closed and resolved', error.stderr)
+        self.assertIn("missing required PPC handlers for 'required_pair': 6 of 6", error.stderr)
 
+    def test_closed_registry_with_forward_declarations(self):
+        folder = self.root/'test/ppc-closed-completeness'
+        sources = [folder/(unit+'.c') for unit in ('opaque-main', 'handlers', 'opaque')]
+        for mode in ('runtime', 'table', 'switch'):
+            ir = self.out/('opaque-registry-'+mode+'.ll')
+            run(options.compiler, '--closed-program', '--closed-family=required_pair',
+                '--ppc-dispatch='+mode, '-S', '-emit-llvm', *sources, '-o', ir)
+            self.assertNotIn('@llvm.global_ctors', ir.read_text())
+            report = json.loads(Path(str(ir)+'.closed.json').read_text())
+            self.assertEqual(['required_pair'], report['selected_families'])
+            self.assertTrue(report['audit']['opaque_resolutions'])
+            exe = self.out/('opaque-registry-'+mode+'.exe')
+            run(options.compiler, '--closed-program', '--ppc-dispatch='+mode, '-O2', *sources, '-o', exe)
+            self.assertEqual('opaque registry OK\n', run(exe).stdout)
     def test_bool_keywords(self):
         for name, expected in (('bool-keywords', 'bool keywords OK\n'),
                                ('ppc-bool', 'PPC bool OK\n')):
