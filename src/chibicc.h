@@ -198,6 +198,26 @@ struct PpcDispatchInfo {
 
 PpcDispatchInfo *ppc_dispatch_info(void);
 
+// Descriptive LLVM metadata for the closed-program service-state pass.
+// Ordinary compilation retains the runtime initializers.
+typedef struct PpcTypeInfo PpcTypeInfo;
+struct PpcTypeInfo {
+  PpcTypeInfo *next;
+  Type *ty;
+  PpcDispatchRuntimeInfo *runtime;
+};
+
+typedef struct PpcGlobalTagInfo PpcGlobalTagInfo;
+struct PpcGlobalTagInfo {
+  PpcGlobalTagInfo *next;
+  Obj *var;
+  Obj *fn;
+  bool all_closed;
+};
+
+PpcTypeInfo *ppc_type_info(void);
+PpcGlobalTagInfo *ppc_global_tag_info(void);
+
 // Global variable can be initialized either by a constant expression
 // or a pointer to another global variable. This struct represents the
 // latter.

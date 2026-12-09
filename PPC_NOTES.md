@@ -1,7 +1,23 @@
-# PPC extension snapshot 31
+# PPC extension snapshot 32
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+Closed-program LLVM builds now freeze const-type service state as well as
+dispatch tables. Separate ppchibicc.state.v1 metadata describes type layouts,
+shared counts/tags, get_spec_ptr bindings and generated initializers. The
+post-link pass checks agreement across units, including opaque users, and
+evaluates supported initializers with bounded storage/work. Counts and tags
+become static constants; get_spec_ptr uses one writable static tag array per
+type with stable addresses. Audited zero-initialized global objects receive
+their tags in data, preserving merged common definitions. Their generated
+constructors and registry allocators/destructors are removed. Open types,
+volatile accesses, nonzero object definitions, escaping service-cell addresses
+and unsupported side effects retain runtime support, with reasons in JSON.
+Ordinary native/LLVM compilation, tag numbering and the registration ABI are
+unchanged. Existing IR without service metadata retains its runtime state.
+No system linker changes are required; this step still requires source-closed
+(const) types, not source-open registries inferred from a whole program.
 
 Case generalizations now require an explicit type for every specialization
 declaration, including default and + extensions. Tag-only alternatives use

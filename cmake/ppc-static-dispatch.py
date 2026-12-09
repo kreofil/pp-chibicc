@@ -23,6 +23,9 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("ppc_dispatch_report", Path(__file__).with_name("ppc-dispatch-report.py"))
 dispatch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dispatch)
+state_spec = importlib.util.spec_from_file_location("ppc_static_state", Path(__file__).with_name("ppc-static-state.py"))
+state = importlib.util.module_from_spec(state_spec)
+state_spec.loader.exec_module(state)
 
 NAME = r'@(?:"(?:\\[0-9A-Fa-f]{2}|[^"\\])*"|[-a-zA-Z$._0-9]+)'
 TOKENS = re.compile(NAME + r'|"(?:\\[0-9A-Fa-f]{2}|[^"\\])*"|;[^\n]*')
@@ -226,7 +229,7 @@ def check_externals(text):
     return sorted(set(externals))
 
 
-def transform(text, module_path, families, entry):
+def transform(text, module_path, families, entry, max_cells=4096):
     chosen = {family["name"] for family in families}
     _, descriptors = dispatch.read_module(module_path)
     selected = [f for f in descriptors if f["name"] in chosen]
@@ -278,8 +281,9 @@ def transform(text, module_path, families, entry):
     edits.append((root.start(), root.end(), '!ppchibicc.dispatch = !{'+', '.join('!'+i for i, _ in records if i not in remove_ids)+'}\n'))
     for start, end, replacement in sorted(edits, reverse=True):
         text = text[:start]+replacement+text[end:]
+    text, state_audit = state.transform(text, globals(), max_cells)
     return text, dict(removed_runtime=sorted(removed), sealed_handlers=sorted(targets),
-                      external_runtime_symbols=externals)
+                      external_runtime_symbols=externals, **state_audit)
 
 
 def run(tool, *args):
@@ -385,7 +389,7 @@ def main():
             families = [f for f in report['functions'] if f['name'] in chosen]
             if len(families) != len(chosen) or any(f['status'] != 'resolved' for f in families):
                 raise ValueError('linked registry no longer has a unique complete solution')
-            text, audit = transform(linked.read_text(), linked, families, args.entry)
+            text, audit = transform(linked.read_text(), linked, families, args.entry, args.max_cells)
             manifest = dict(schema='ppchibicc.closed-program.v1', entry=args.entry,
                             target=TARGET, datalayout=LAYOUT, inputs=inputs,
                             selected_families=sorted(chosen))
@@ -396,7 +400,9 @@ def main():
             transformed.write_text(text)
             run(args.llvm_as, transformed, '-o', work / 'static.bc')
             run(args.llvm_opt, '-passes=verify', '-disable-output', work / 'static.bc')
-            result = dict(manifest, optimization_applied=bool(families), program_completeness='explicit-input-set',
+            result = dict(manifest, optimization_applied=bool(families),
+                          state_optimization_applied=bool(audit['static_types'] or audit['static_objects']),
+                          program_completeness='explicit-input-set',
                           manifest_sha256=manifest_sha, output_sha256=hashlib.sha256(text.encode()).hexdigest(),
                           llvm_major=versions[0], functions=families, audit=audit,
                           unselected_families=[dict(name=f['name'], status=f['status'], issues=f['issues'])

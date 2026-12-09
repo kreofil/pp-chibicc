@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import itertools
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -14,9 +15,9 @@ import unittest
 sys.dont_write_bytecode = True
 
 
-def run(*args, expected=0):
+def run(*args, expected=0, env=None):
     process = subprocess.run([str(arg) for arg in args], text=True, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, timeout=60)
+                             stderr=subprocess.PIPE, timeout=60, env=env)
     if process.returncode != expected:
         raise AssertionError(f"{args}: exit {process.returncode}, expected {expected}\n"+process.stdout+process.stderr)
     return process
@@ -111,6 +112,133 @@ class StaticDispatchTests(unittest.TestCase):
             for index, order in enumerate(itertools.permutations(paths)):
                 output, _ = self.freeze(order, mode+'-order-'+str(index))
                 self.execute(output, mode+'-order-'+str(index), 'closed registry OK\n')
+
+    @classmethod
+    def state_inputs(cls, stem):
+        return [cls.compile_file(cls.root/'test/ppc-static-state'/(unit+'.c'), stem+'-'+unit)
+                for unit in ('main', 'opaque', 'objects')]
+
+    def test_static_service_state_across_modules(self):
+        inputs = self.state_inputs('state')
+        for index, order in enumerate(itertools.permutations(inputs)):
+            output, report = self.freeze(order, 'state-order-'+str(index), extra=('--allow-empty',))
+            self.assertTrue(report['state_optimization_applied'])
+            self.assertFalse(report['optimization_applied'])  # opaque dispatch still uses runtime
+            audit = report['audit']
+            self.assertEqual(['StateChoice', 'StateDefault', 'StateEmpty', 'StateEnum', 'StatePointer', 'StateUnion'], audit['static_types'])
+            self.assertIn('shared_choice', audit['static_objects'])
+            self.assertIn('choices', audit['static_objects'])
+            self.assertIn('state_box', audit['static_objects'])
+            self.assertTrue(any(r.get('object') == 'volatile_choice' for r in audit['retained_state']))
+            text = output.read_text()
+            self.assertIn('private global [3 x i32] [i32 0, i32 1, i32 2]', text)
+            for fn in audit['removed_state_runtime']:
+                self.assertNotIn(fn, text)
+            self.execute(output, 'state-order-'+str(index), 'static state OK\n')
+        for backend in ('native', 'llvm'):
+            exe = self.out/('state-'+backend+'.exe')
+            run(options.compiler, *(['--backend=llvm'] if backend == 'llvm' else []),
+                *(self.root/'test/ppc-static-state'/(n+'.c') for n in ('main', 'opaque', 'objects')), '-o', exe,
+                env=dict(os.environ, PPCHIBICC_LLVM_OPT=str(options.llvm_opt), PPCHIBICC_LLVM_LLC=str(options.llvm_llc)))
+            self.assertEqual('static state OK\n', run(exe).stdout)
+
+    def test_incompatible_closed_service_descriptions(self):
+        inputs = self.state_inputs('state-conflict')
+        different = self.compile_text('state-different', '''
+typedef struct StateChoice { int common; } case { void first; long second; } const StateChoice;
+''')
+        self.freeze([*inputs, different], 'state-conflict', expected=2, extra=('--allow-empty',))
+
+    def test_service_binding_escape_retains_runtime(self):
+        inputs = self.state_inputs('state-escape')
+        escape = self.compile_text('state-address', '''
+extern int __ppc_StateChoice_count;
+int *state_escape(void) { return &__ppc_StateChoice_count; }
+''')
+        output, report = self.freeze([*inputs, escape], 'state-escape-result', extra=('--allow-empty',))
+        self.assertNotIn('StateChoice', report['audit']['static_types'])
+        self.assertTrue(any(r.get('type') == 'StateChoice' and 'escapes' in r['reason'] for r in report['audit']['retained_state']))
+        self.execute(output, 'state-escape-result', 'static state OK\n')
+
+    def test_service_initializer_side_effect_is_preserved(self):
+        inputs = self.state_inputs('state-side-effect')
+        text = inputs[0].read_text()
+        meta = self.reader.state.records(text, self.reader)
+        fn = next(row[5] for _, row in meta if row[1] == 'runtime' and row[3] == 'StateEnum' and row[4] == 'tag:1')
+        body = self.reader.functions(text)[fn]['body']
+        # Add a real observable side effect in the registration path.
+        updated = body.rsplit('  ret void', 1)
+        text = text.replace(body, updated[0]+'  call i32 @putchar(i32 33)\n  ret void'+updated[1])
+        text += '\ndeclare i32 @putchar(i32)\n'
+        inputs[0].write_text(text)
+        output, report = self.freeze(inputs, 'state-side-effect-result', extra=('--allow-empty',))
+        self.assertNotIn('StateEnum', report['audit']['static_types'])
+        self.assertIn(fn, self.reader.functions(output.read_text()))
+        self.execute(output, 'state-side-effect-result', '!static state OK\n')
+
+    def test_strong_global_initializer_is_preserved(self):
+        inputs = self.state_inputs('state-strong')
+        strong = self.compile_text('state-strong-definition', '''
+#include "'''+str(self.root/'test/ppc-static-state/types.h')+'''"
+StateChoice.second shared_choice = {73, 19};
+''')
+        output, report = self.freeze([*inputs, strong], 'state-strong-result', extra=('--allow-empty',))
+        self.assertNotIn('shared_choice', report['audit']['static_objects'])
+        self.assertTrue(any(r.get('object') == 'shared_choice' for r in report['audit']['retained_state']))
+        self.execute(output, 'state-strong-result', 'static state OK\n')
+
+    def test_unrelated_constructor_and_open_nested_object_are_preserved(self):
+        inputs = self.state_inputs('state-unrelated')
+        text = inputs[0].read_text()
+        array = re.search(r'^@llvm\.global_ctors = appending global \[(\d+) x \{ i32, ptr, ptr \}\] \[(.*?)\]', text, re.M | re.S)
+        entry = '{ i32, ptr, ptr } { i32 500, ptr @user_init, ptr null }'
+        replacement = '@llvm.global_ctors = appending global ['+str(int(array[1])+1)+' x { i32, ptr, ptr }] ['+array[2]+', '+entry+']'
+        text = text[:array.start()]+replacement+text[array.end():]
+        text += '\ndefine internal void @user_init() {\nentry:\n  store i32 17, ptr @user_started, align 1\n  ret void\n}\n'
+        inputs[0].write_text(text)
+        nested = self.compile_text('state-open-nested', '''
+typedef struct StateOpen {} enum { first } StateOpen;
+typedef struct StateNested {} case { StateOpen child; } const StateNested;
+StateNested.child state_nested;
+''')
+        output, report = self.freeze([*inputs, nested], 'state-unrelated-result', extra=('--allow-empty',))
+        self.assertIn('user_init', self.reader.functions(output.read_text()))
+        self.assertTrue(any(r.get('object') == 'state_nested' for r in report['audit']['retained_state']))
+        self.assertTrue(any(r.get('type') == 'StateOpen' for r in report['audit']['retained_state']))
+        self.execute(output, 'state-unrelated-result', 'static state OK\n')
+
+    def test_service_priority_and_outside_calls_retain_runtime(self):
+        for kind in ('priority', 'call'):
+            inputs = self.state_inputs('state-'+kind)
+            text = inputs[0].read_text()
+            fn = next(row[5] for _, row in self.reader.state.records(text, self.reader)
+                      if row[1] == 'runtime' and row[3] == 'StateEnum' and row[4] == 'ptr-init')
+            if kind == 'priority':
+                text = text.replace('i32 151, ptr @"'+fn+'",', 'i32 152, ptr @"'+fn+'",')
+            else:
+                text += '\ndefine void @outside_state_call() {\nentry:\n  call void @"'+fn+'"()\n  ret void\n}\n'
+            inputs[0].write_text(text)
+            output, report = self.freeze(inputs, 'state-'+kind+'-result', extra=('--allow-empty',))
+            self.assertNotIn('StateEnum', report['audit']['static_types'])
+            self.assertIn(fn, self.reader.functions(output.read_text()))
+            self.execute(output, 'state-'+kind+'-result', 'static state OK\n')
+
+    def test_service_metadata_absence_and_limits(self):
+        inputs = self.state_inputs('state-legacy')
+        for path in inputs:
+            text = path.read_text()
+            ids = {ident for ident, _ in self.reader.state.records(text, self.reader)}
+            text = re.sub(r'^!ppchibicc\.state = [^\n]*\n', '', text, flags=re.M)
+            text = re.sub(r'^!(\d+) = [^\n]*\n', lambda m: '' if m[1] in ids else m[0], text, flags=re.M)
+            path.write_text(text)
+        output, report = self.freeze(inputs, 'state-legacy-result', extra=('--allow-empty',))
+        self.assertFalse(report['state_optimization_applied'])
+        self.execute(output, 'state-legacy-result', 'static state OK\n')
+        inputs = self.state_inputs('state-limit')
+        output, report = self.freeze(inputs, 'state-limit-result', extra=('--allow-empty', '--max-cells', '2'))
+        self.assertNotIn('StateChoice', report['audit']['static_types'])
+        self.assertIn('StatePointer', report['audit']['static_types'])
+        self.execute(output, 'state-limit-result', 'static state OK\n')
 
     def test_multimethods_records_varargs_and_open_neighbors(self):
         for mode in ('runtime', 'table', 'switch'):

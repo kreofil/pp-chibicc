@@ -190,6 +190,18 @@ int main(void) { Open.a x; return choose<&x>() != 17; }
                         self.assertEqual(['vla_sum'] if name == 'ppc-multimethod-vla' else [],
                                          report['selected_families'])
 
+    def test_static_type_service_data(self):
+        sources = [self.root/'test/ppc-static-state'/(unit+'.c') for unit in ('main', 'opaque', 'objects')]
+        for level in ('0', '2'):
+            exe = self.out/('static-state-O'+level+'.exe')
+            run(options.compiler, '--closed-program', '-O'+level, *sources, '-o', exe)
+            self.assertEqual('static state OK\n', run(exe).stdout)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertTrue(report['state_optimization_applied'])
+            self.assertIn('StateChoice', report['audit']['static_types'])
+            self.assertIn('choices', report['audit']['static_objects'])
+            self.assertTrue(any(r.get('object') == 'volatile_choice' for r in report['audit']['retained_state']))
+
     def test_bool_keywords(self):
         for name, expected in (('bool-keywords', 'bool keywords OK\n'),
                                ('ppc-bool', 'PPC bool OK\n')):
