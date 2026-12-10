@@ -286,6 +286,56 @@ int required_pair<struct RequiredLeft *left, struct RequiredRight *right>(void) 
             exe = self.out/('opaque-registry-'+mode+'.exe')
             run(options.compiler, '--closed-program', '--ppc-dispatch='+mode, '-O2', *sources, '-o', exe)
             self.assertEqual('opaque registry OK\n', run(exe).stdout)
+
+    def test_source_open_type_closure(self):
+        folder = self.root/'test/ppc-open-static'
+        sources = [folder/(unit+'.c') for unit in ('main', 'first', 'second')]
+        objects = []
+        for source in sources:
+            obj = self.out/('open-'+source.stem+'.o')
+            run(options.compiler, '--closed-program', '-c', source, '-o', obj)
+            objects.append(obj)
+        for level, inputs in (('0', sources), ('2', objects)):
+            exe = self.out/('source-open-O'+level+'.exe')
+            run(options.compiler, '--closed-program', '--closed-type=OpenColor', '--closed-type=OpenShape',
+                '-O'+level, *inputs, '-o', exe)
+            self.assertEqual('open static registry OK\n', run(exe).stdout)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(['color', 'shape'], report['selected_families'])
+            self.assertEqual(['OpenColor', 'OpenShape'], report['closed_types'])
+
+    def test_source_open_type_errors_preserve_output(self):
+        folder = self.root/'test/ppc-open-static'
+        original = (folder/'second.c').read_text()
+        missing = self.source('open-missing', original.replace('int color<OpenColor.green *x>(void) { return 30; }', ''))
+        exe = self.out/'open-missing.exe'
+        report = Path(str(exe)+'.closed.json')
+        exe.write_text('old executable')
+        report.write_text('old report')
+        error = run(options.compiler, '--closed-program', '--closed-type=OpenColor', '-I'+str(folder),
+                    folder/'main.c', folder/'first.c', missing, '-o', exe, failure=True)
+        self.assertIn("missing required PPC handlers for 'color'", error.stderr)
+        self.assertIn('OpenColor.green', error.stderr)
+        self.assertEqual('old executable', exe.read_text())
+        self.assertEqual('old report', report.read_text())
+        for extra in ((), ('--closed-program', '-c'), ('--closed-program', '-E'), ('--closed-program', '-M')):
+            run(options.compiler, *extra, '--closed-type=OpenColor', folder/'main.c', '-o', exe, failure=True)
+        for definition, name in (('struct P {} nullptr { int *one; };', 'P'),
+                                 ('struct U {} union sizeof(double) { int one; };', 'U')):
+            source = self.source('open-unsupported-'+name, definition+'\nint main(void){return 0;}\n')
+            error = run(options.compiler, '--closed-program', '--closed-type='+name, source, '-o', exe, failure=True)
+            self.assertIn('not supported yet', error.stderr)
+
+    def test_source_open_cmake_targets(self):
+        build = self.out/'open cmake build'
+        run(options.cmake, '-S', self.root/'test/ppc-open-static', '-B', build,
+            '-DCMAKE_C_COMPILER='+str(options.compiler),
+            '-DPPCHIBICC_CLOSED_MODULE='+str(self.root/'cmake/PpchibiccClosedProgram.cmake'))
+        run(options.cmake, '--build', build)
+        self.assertEqual('open static registry OK\n', run(build/'open-static').stdout)
+        report = json.loads((build/'open-static.closed.json').read_text())
+        self.assertEqual(['OpenColor', 'OpenShape'], report['closed_types'])
+        run(Path(options.cmake).with_name('ctest'), '--test-dir', build, '--output-on-failure')
     def test_bool_keywords(self):
         for name, expected in (('bool-keywords', 'bool keywords OK\n'),
                                ('ppc-bool', 'PPC bool OK\n')):

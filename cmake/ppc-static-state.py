@@ -238,7 +238,8 @@ def definition(text, name, width, core):
     raise Retain('service binding is not an unmodified common cell')
 
 
-def transform(text, core, max_cells):
+def transform(text, core, max_cells, program_types=None):
+    program_types = program_types or {}
     core = SimpleNamespace(**core)
     meta = records(text, core)
     fns, arrays = core.functions(text), core.initializers(text)
@@ -298,10 +299,12 @@ def transform(text, core, max_cells):
                 runtime_check(fn, 'dtors' if free else 'ctors', 101 if role.startswith('tag:') else 151, fns, arrays, core)
                 if role.startswith('tag:'):
                     env = {n: (ty, 0) for n, (ty, _) in expected.items()}
-                    evaluated = Initializer(fns[fn]['body'], core, env, max_cells*4).run()
                     index = int(role[4:])
+                    if name in program_types:
+                        env.update({n: ('i32', index-1) for n in counts})
+                    evaluated = Initializer(fns[fn]['body'], core, env, max_cells*4).run()
                     matching = {n for i, n in tags[name] if i == index}
-                    wanted = {(n, 0, 4): extent-1 for n in counts}
+                    wanted = {(n, 0, 4): index if name in program_types else extent-1 for n in counts}
                     if not matching:
                         raise Retain('tag initializer has no matching binding')
                     actual = evaluated.writes
@@ -355,7 +358,7 @@ def transform(text, core, max_cells):
     for name, descriptions in sorted(objects.items()):
         try:
             if not all(closed for _, closed in descriptions):
-                raise Retain('object contains open tags')
+                raise Retain('object contains source-open tags')
             constructors = [fn for fn, _ in descriptions]
             # Only merged zero definitions are safe here. A strong initialized
             # definition can override a tentative declaration from another TU.

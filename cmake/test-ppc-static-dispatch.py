@@ -54,10 +54,10 @@ class StaticDispatchTests(unittest.TestCase):
         return output
 
     @classmethod
-    def compile_text(cls, stem, text):
+    def compile_text(cls, stem, text, mode='runtime'):
         source = cls.out/(stem+'.c')
         source.write_text(text)
-        return cls.compile_file(source, stem)
+        return cls.compile_file(source, stem, mode)
 
     @classmethod
     def freeze(cls, inputs, stem, expected=0, extra=(), closed=True):
@@ -407,6 +407,118 @@ int main(void) { return 0; }
             wrong = self.compile_text('opaque-wrong-abi-'+str(index), text)
             self.freeze([*inputs[:2], wrong], 'opaque-incompatible-'+str(index), expected=2,
                         extra=('--family', 'required_pair'))
+
+    @classmethod
+    def open_inputs(cls, stem, mode='runtime'):
+        folder = cls.root/'test/ppc-open-static'
+        main = cls.compile_text(stem+'-main', '#define REPORT_INDICES\n#include "'+str(folder/'main.c')+'"\n', mode)
+        return [main, *[cls.compile_file(folder/(unit+'.c'), stem+'-'+unit, mode) for unit in ('first', 'second')]]
+
+    def test_source_open_enum_case_all_module_orders(self):
+        for mode in ('runtime', 'table', 'switch'):
+            inputs = self.open_inputs('open-'+mode, mode)
+            for index, order in enumerate(itertools.permutations(inputs)):
+                stem = 'open-'+mode+'-order-'+str(index)
+                output, report = self.freeze(order, stem, extra=('--type', 'OpenColor', '--type', 'OpenShape'))
+                self.assertEqual(['color', 'shape'], report['selected_families'])
+                closures = {r['name']: r for r in report['audit']['closed_program_types']}
+                self.assertEqual({'OpenColor', 'OpenShape'}, set(closures))
+                values = {name: {s['name']: s['index'] for s in row['specializations']} for name, row in closures.items()}
+                numbers = [values['OpenColor'][k] for k in ('red', 'blue', 'green')]+[values['OpenShape'][k] for k in ('point', 'box', 'circle')]
+                expected = ' '.join(map(str, numbers))+'\nopen static registry OK\n'
+                self.execute(output, stem, expected)
+                baseline = self.out/(stem+'-baseline.ll')
+                run(options.llvm_link, '-S', *order, '-o', baseline)
+                self.execute(baseline, stem+'-baseline', expected)
+                for fn in self.reader.functions(output.read_text()):
+                    self.assertFalse(fn.startswith(('__ppc_ctor_101_', '__ppc_ctor_151_', '__ppc_ctor_201_', '__ppc_ctor_361_', '__ppc_dtor_151_', '__ppc_dtor_201_')))
+
+    def test_source_open_selection_is_explicit(self):
+        inputs = self.open_inputs('open-selected')
+        output, report = self.freeze(inputs, 'open-default', extra=('--allow-empty',))
+        self.assertFalse(report['optimization_applied'])
+        self.assertFalse(report['audit']['closed_program_types'])
+        output, report = self.freeze(inputs, 'open-color-only', extra=('--type', 'OpenColor'))
+        self.assertEqual(['color'], report['selected_families'])
+        self.assertEqual(['OpenColor'], report['closed_types'])
+        self.assertTrue(any(f['name'] == 'shape' and f['status'] == 'excluded' for f in report['unselected_families']))
+
+    def test_source_open_constraints_and_conflicting_payloads(self):
+        inputs = self.open_inputs('open-invalid')
+        folder = self.root/'test/ppc-open-static'
+        conflict = self.compile_text('open-conflict', '#include "'+str(folder/'types.h')+'"\nOpenShape + { double box; };\n')
+        self.freeze([*inputs, conflict], 'open-conflict-result', expected=2, extra=('--type', 'OpenShape'))
+        multimethod = self.compile_text('open-multi', '#include "'+str(folder/'types.h')+'"\n'
+            'int open_pair<OpenColor *a, OpenColor *b>(void) { return 0; }\n')
+        self.freeze([*inputs, multimethod], 'open-multi-result', expected=2, extra=('--type', 'OpenColor'))
+        escape = self.compile_text('open-state-escape', 'extern int __ppc_OpenColor_count; int *escape(void){return &__ppc_OpenColor_count;}\n')
+        self.freeze([*inputs, escape], 'open-escape-result', expected=2, extra=('--type', 'OpenColor'))
+        self.freeze(inputs, 'open-unknown-result', expected=2, extra=('--type', 'UnknownType'))
+        self.freeze(inputs, 'open-limit-result', expected=2, extra=('--type', 'OpenColor', '--max-cells', '2'))
+        original = inputs[2].read_text()
+        inputs[2].write_text(original.replace('i32 101, ptr ', 'i32 102, ptr '))
+        self.freeze(inputs, 'open-priority-result', expected=2, extra=('--type', 'OpenColor'))
+        body = next(fn['body'] for n, fn in self.reader.functions(original).items()
+                    if n.startswith('__ppc_ctor_301_handler_') and '__ppc_color_OpenColor_green' in fn['body'])
+        bad_body = body.replace('@"__ppc_OpenColor_green_tag"', '@"__ppc_OpenColor_red_tag"')
+        self.assertNotEqual(body, bad_body)
+        inputs[2].write_text(original.replace(body, bad_body))
+        self.freeze(inputs, 'open-wrong-slot', expected=2, extra=('--type', 'OpenColor'))
+        root = re.search(r'^!ppchibicc\.registry = !\{([^\n]*)\}\n', original, re.M)
+        ids = set(re.findall(r'!(\d+)', root[1]))
+        legacy = original[:root.start()]+original[root.end():]
+        legacy = re.sub(r'^!(\d+) = [^\n]*\n', lambda m: '' if m[1] in ids else m[0], legacy, flags=re.M)
+        inputs[2].write_text(legacy)
+        self.freeze(inputs, 'open-legacy-registry', expected=2, extra=('--type', 'OpenColor'))
+
+    def test_source_open_empty_and_named_zero(self):
+        source = self.compile_text('open-empty-named', '''
+typedef struct Empty {} enum {} Empty;
+typedef struct Named {} case { default void origin; void one; } Named;
+int pick_named<Named *x>(void) = 0;
+int pick_named<Named.origin *x>(void) { return 0; }
+int pick_named<Named.one *x>(void) { return 1; }
+int main(void) {
+  return get_spec_size(Empty) != 1 || get_spec_var_index(get_spec_ptr(Empty, 0)) != 0 ||
+         pick_named<get_spec_ptr(Named, 0)>() != 0 || pick_named<get_spec_ptr(Named, 1)>() != 1;
+}
+''')
+        output, report = self.freeze([source], 'open-empty-named-result', extra=('--type', 'Empty', '--type', 'Named'))
+        self.assertEqual([1, 2], [t['extent'] for t in report['audit']['closed_program_types']])
+        self.execute(output, 'open-empty-named-result', '')
+
+    def test_source_open_late_default_and_opaque_client(self):
+        folder = self.root/'test/ppc-open-static'
+        inputs = [self.compile_file(folder/(unit+'.c'), 'open-default-'+unit) for unit in ('main', 'first')]
+        missing = self.compile_text('open-default-second',
+            '#include "'+str(folder/'types.h')+'"\n'+
+            (folder/'second.c').read_text().replace('#include "types.h"', '')
+                 .replace('int color<OpenColor.green *x>(void) { return 30; }', ''))
+        default = self.compile_text('open-late-default', '#include "'+str(folder/'types.h')+'"\n'
+            'int color<OpenColor *x>(void) { return 30; }\n')
+        opaque = self.compile_text('open-forward-client', '''
+struct OpenColor;
+int color<struct OpenColor *x>(void) = 0;
+int opaque_color(struct OpenColor *x) { return color<x>(); }
+''')
+        for index, order in enumerate(([default, *inputs, missing, opaque], [*inputs, missing, opaque, default])):
+            output, report = self.freeze(order, 'open-late-default-'+str(index), extra=('--type', 'OpenColor', '--type', 'OpenShape'))
+            self.assertIn(dict(name='color', cell_count=4, coverage='default'), report['audit']['completeness_checks'])
+            self.execute(output, 'open-late-default-'+str(index), 'open static registry OK\n')
+
+    def test_source_open_default_must_preserve_occupied_slots(self):
+        inputs = self.open_inputs('open-fill')
+        folder = self.root/'test/ppc-open-static'
+        default = self.compile_text('open-fill-default', '#include "'+str(folder/'types.h')+'"\n'
+            'int color<OpenColor *x>(void) { return 99; }\n')
+        text = default.read_text()
+        body = next(fn['body'] for n, fn in self.reader.functions(text).items() if n.startswith('__ppc_ctor_301_fill_'))
+        branches = list(re.finditer(r'br i1 %[-a-zA-Z$._0-9]+, label (%"[^"]+"), label %"[^"]+"', body))
+        self.assertEqual(2, len(branches))
+        guard = branches[1]
+        bad = body[:guard.start()]+'br label '+guard[1]+body[guard.end():]
+        default.write_text(text.replace(body, bad))
+        self.freeze([*inputs, default], 'open-unconditional-default', expected=2, extra=('--type', 'OpenColor'))
 
     def test_unknown_native_dependency(self):
         extra = self.compile_text('external', 'int external_user_module(void);\n'

@@ -23,6 +23,7 @@ static bool opt_S;
 static bool opt_emit_llvm;
 static bool opt_closed_program;
 static StringArray opt_closed_families;
+static StringArray opt_closed_types;
 static char *opt_closed_report;
 static Backend opt_backend;
 static bool opt_backend_explicit;
@@ -56,6 +57,7 @@ static void usage(int status) {
   fprintf(stderr, "  --ppc-dispatch=auto|runtime|table|switch  guarded closed-family dispatch\n");
   fprintf(stderr, "  --closed-program  build a complete LLVM program; -c stores raw IR objects\n");
   fprintf(stderr, "  --closed-family=NAME  require a resolved closed family (repeatable)\n");
+  fprintf(stderr, "  --closed-type=NAME    close a named enum/case registry at final build\n");
   fprintf(stderr, "  --closed-report=PATH  final closure manifest (default: OUTPUT.closed.json)\n");
   fprintf(stderr, "  -O0/-O1/-O2/-O3/-Os/-Oz  LLVM optimization level (default: -O0)\n");
   fprintf(stderr, "  PPCHIBICC_LLVM_OPT / PPCHIBICC_LLVM_LLC override tool paths\n");
@@ -195,6 +197,11 @@ static void parse_args(int argc, char **argv) {
     if (!strncmp(argv[i], "--closed-family=", 16)) {
       if (!argv[i][16]) error("empty --closed-family");
       strarray_push(&opt_closed_families, argv[i] + 16);
+      continue;
+    }
+    if (!strncmp(argv[i], "--closed-type=", 14)) {
+      if (!argv[i][14]) error("empty --closed-type");
+      strarray_push(&opt_closed_types, argv[i] + 14);
       continue;
     }
     if (!strncmp(argv[i], "--closed-report=", 16)) {
@@ -422,15 +429,17 @@ static void parse_args(int argc, char **argv) {
     error("no input files");
 
   if (opt_closed_program) {
+    if (opt_closed_types.len && (opt_E || opt_M))
+      error("--closed-type is a link-stage option");
     if (opt_backend_explicit && opt_backend != BACKEND_LLVM)
       error("--closed-program requires the LLVM backend");
     if (opt_shared)
       error("--closed-program builds executables, not shared libraries");
-    if (opt_c && (opt_closed_families.len || opt_closed_report))
-      error("--closed-family and --closed-report are link-stage options");
+    if (opt_c && (opt_closed_families.len || opt_closed_types.len || opt_closed_report))
+      error("--closed-family, --closed-type and --closed-report are link-stage options");
     opt_backend = BACKEND_LLVM;
-  } else if (opt_closed_families.len || opt_closed_report) {
-    error("--closed-family and --closed-report require --closed-program");
+  } else if (opt_closed_families.len || opt_closed_types.len || opt_closed_report) {
+    error("--closed-family, --closed-type and --closed-report require --closed-program");
   }
 
   if (opt_emit_llvm && (!opt_S || opt_c || opt_E || opt_M))
@@ -1014,6 +1023,10 @@ static void build_closed_program(int argc, char **argv) {
   for (int i = 0; i < opt_closed_families.len; i++) {
     strarray_push(&command, "--family");
     strarray_push(&command, opt_closed_families.data[i]);
+  }
+  for (int i = 0; i < opt_closed_types.len; i++) {
+    strarray_push(&command, "--type");
+    strarray_push(&command, opt_closed_types.data[i]);
   }
   for (int i = 0; i < modules.len; i++) strarray_push(&command, modules.data[i]);
   strarray_push(&command, NULL);

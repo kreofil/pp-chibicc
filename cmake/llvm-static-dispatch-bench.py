@@ -98,7 +98,7 @@ def build(args, directory):
     for path in sorted(example.iterdir()):
         if path.suffix in ('.c', '.h'):
             shutil.copy2(path, directory/'source'/path.name)
-    for name in ('llvm-static-dispatch-bench.py', 'llvm_bench.py', 'ppc-static-dispatch.py', 'ppc-static-state.py', 'ppc-dispatch-report.py'):
+    for name in ('llvm-static-dispatch-bench.py', 'llvm_bench.py', 'ppc-static-dispatch.py', 'ppc-static-state.py', 'ppc-close-types.py', 'ppc-dispatch-report.py'):
         shutil.copy2(root/'cmake'/name, directory/'source/tools'/name)
     reader = load_sealer(root)
 

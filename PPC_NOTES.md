@@ -1,7 +1,23 @@
-# PPC extension snapshot 34
+# PPC extension snapshot 35
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+An explicit --closed-program --closed-type=TAG can close a source-open enum or
+case registry across all supplied IR modules. Shared-header registrations merge
+by their common tag cells; layouts, zero aliases and payload descriptions must
+agree. The pass evaluates priority-101 registration in linked initializer order
+to preserve the existing numbering for that composition. It remaps TU-local
+handler coordinates, audits/fixes service cells and emits immutable handler
+tables, requiring complete unambiguous coverage (or a real default). Escaping
+state, missing metadata, unsupported effects and conflicting descriptions fail
+the requested build without replacing previous outputs. This first step accepts
+named enum/case types used only by families with one polymorphic argument;
+source-open nullptr/union and multimethod closure are deferred. Source const
+semantics and ordinary/unspecified open registries are unchanged. Some source-
+open global-object tag constructors remain, using already fixed tag values.
+CMake TYPES selects registries on the final executable. JSON closed_types and
+audit.closed_program_types record the choice, final indices and covered families.
 
 Forward PPC declarations can participate in static closed-program dispatch.
 The optional ppchibicc.registry.v1 metadata retains family signatures, type

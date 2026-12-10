@@ -26,6 +26,9 @@ spec.loader.exec_module(dispatch)
 state_spec = importlib.util.spec_from_file_location("ppc_static_state", Path(__file__).with_name("ppc-static-state.py"))
 state = importlib.util.module_from_spec(state_spec)
 state_spec.loader.exec_module(state)
+closure_spec = importlib.util.spec_from_file_location("ppc_close_types", Path(__file__).with_name("ppc-close-types.py"))
+type_closure = importlib.util.module_from_spec(closure_spec)
+closure_spec.loader.exec_module(type_closure)
 
 NAME = r'@(?:"(?:\\[0-9A-Fa-f]{2}|[^"\\])*"|[-a-zA-Z$._0-9]+)'
 TOKENS = re.compile(NAME + r'|"(?:\\[0-9A-Fa-f]{2}|[^"\\])*"|;[^\n]*')
@@ -296,6 +299,45 @@ def check_completeness(report):
     return checked
 
 
+def metadata_line(ident, fields):
+    operands = []
+    for kind, value in fields:
+        if kind == 'string':
+            escaped = ''.join(chr(b) if 32 <= b < 127 and b not in (34, 92) else '\\%02X' % b
+                              for b in value.encode('utf-8'))
+            operands.append('!"'+escaped+'"')
+        elif kind == 'ptr':
+            operands.append('ptr '+(quoted(value) if value else 'null'))
+        else:
+            operands.append(kind+' '+str(value))
+    return '!'+str(ident)+' = !{'+', '.join(operands)+'}\n'
+
+
+def registry_records(text):
+    root = re.search(r'^!ppchibicc\.registry = !\{([^\n]*)\}\n', text, re.M)
+    if not root:
+        return []
+    nodes = dict(re.findall(r'^!(\d+) = !\{([^\n]*)\}$', text, re.M))
+    ids = re.findall(r'!(\d+)', root[1])
+    if len(ids) != len(set(ids)) or re.sub(r'!\d+|[\s,]', '', root[1]):
+        raise ValueError('invalid registry metadata root')
+    shapes = {'family': 'string string string string string i32 ptr',
+              'axis': 'string string string string i32 string ptr',
+              'handler': 'string string string string string ptr i1 i1',
+              'runtime': 'string string string string string ptr',
+              'fallback': 'string string string string ptr'}
+    result = []
+    for ident in ids:
+        if ident not in nodes:
+            raise ValueError('missing registry metadata node')
+        fields = dispatch.fields(nodes[ident])
+        if len(fields) < 2 or fields[0] != ('string', 'ppchibicc.registry.v1') or fields[1][1] not in shapes:
+            raise ValueError('unsupported registry metadata')
+        values = dispatch.values(fields, shapes[fields[1][1]])
+        result.append((ident, fields, values))
+    return result
+
+
 def resolve_opaque(text, static_types):
     """Normalize forward registry views against complete const definitions.
 
@@ -308,26 +350,16 @@ def resolve_opaque(text, static_types):
         return text, {}, []
     nodes = dict(re.findall(r'^!(\d+) = !\{([^\n]*)\}$', text, re.M))
     ids = re.findall(r'!(\d+)', root[1])
-    if len(ids) != len(set(ids)) or re.sub(r'!\d+|[\s,]', '', root[1]):
-        raise ValueError('invalid registry metadata root')
-    shapes = {'family': 'string string string string string i32 ptr',
-              'axis': 'string string string string i32 string ptr',
-              'handler': 'string string string string string ptr i1 i1',
-              'runtime': 'string string string string string ptr',
-              'fallback': 'string string string string ptr'}
     groups = {}
-    for ident in ids:
-        if ident not in nodes:
-            raise ValueError('missing registry metadata node')
-        fields = dispatch.fields(nodes[ident])
-        if len(fields) < 2 or fields[0] != ('string', 'ppchibicc.registry.v1') or fields[1][1] not in shapes:
-            raise ValueError('unsupported registry metadata')
-        values = dispatch.values(fields, shapes[fields[1][1]])
+    for ident, fields, values in registry_records(text):
         groups.setdefault((values[2], values[3]), []).append((ident, fields, values))
     described_types = {}
+    tag_bindings = {}
     for _, row in state.records(text, argparse.Namespace(dispatch=dispatch)):
         if row[1] == 'type':
             described_types.setdefault(row[3], []).append(row)
+        elif row[1] == 'tag':
+            tag_bindings.setdefault(row[3], set()).add(row[5])
     closed = {}
     for name, rows in described_types.items():
         complete = [row for row in rows if row[4] != 'opaque' and row[5]]
@@ -353,17 +385,7 @@ def resolve_opaque(text, static_types):
 
     def emit(fields):
         nonlocal next_id
-        operands = []
-        for kind, value in fields:
-            if kind == 'string':
-                escaped = ''.join(chr(b) if 32 <= b < 127 and b not in (34, 92) else '\\%02X' % b
-                                  for b in value.encode('utf-8'))
-                operands.append('!"'+escaped+'"')
-            elif kind == 'ptr':
-                operands.append('ptr '+(quoted(value) if value else 'null'))
-            else:
-                operands.append(kind+' '+str(value))
-        additions.append((str(next_id), '!'+str(next_id)+' = !{'+', '.join(operands)+'}\n'))
+        additions.append((str(next_id), metadata_line(next_id, fields)))
         next_id += 1
 
     for key, rows in sorted(groups.items()):
@@ -384,6 +406,7 @@ def resolve_opaque(text, static_types):
             if axis[6] not in closed[axis[5]][2]:
                 raise ValueError('registry count binding disagrees with closed type: '+name)
             bindings.add(axis[6])
+            bindings.update(tag_bindings.get(axis[5], []))
         fallbacks = [r[4] for _, _, r in rows if r[1] == 'fallback']
         if len(fallbacks) > 1:
             raise ValueError('duplicate registry fallback: '+name)
@@ -511,6 +534,7 @@ def main():
     parser.add_argument('--allow-empty', action='store_true', help='permit a complete program without eligible tables')
     parser.add_argument('--quiet', action='store_true')
     parser.add_argument('--family', action='append', default=[], help='require transformation of this family')
+    parser.add_argument('--type', action='append', default=[], help='close a named source-open enum/case registry (one polymorphic argument)')
     parser.add_argument('--entry', default='main')
     parser.add_argument('-o', '--output', required=True, type=Path)
     parser.add_argument('--report', type=Path)
@@ -570,7 +594,11 @@ def main():
             linked = work / 'linked.ll'
             run(args.llvm_link, '-S', *modules, '-o', linked)
             run(args.llvm_opt, '-passes=verify', '-disable-output', linked)
-            text, state_audit = state.transform(linked.read_text(), globals(), args.max_cells)
+            text, program_types = type_closure.transform(linked.read_text(), globals(), set(args.type), args.max_cells)
+            text, state_audit = state.transform(text, globals(), args.max_cells, program_types)
+            if set(args.type)-set(state_audit['static_types']):
+                failures = [r for r in state_audit['retained_state'] if r.get('type') in args.type]
+                raise ValueError('requested type state could not be frozen: '+json.dumps(failures, ensure_ascii=False))
             text, opaque_runtime, resolutions = resolve_opaque(text, state_audit['static_types'])
             linked.write_text(text)
             run(args.llvm_opt, '-passes=verify', '-disable-output', linked)
@@ -582,11 +610,13 @@ def main():
                     family['status'] = 'blocked'
                     family['issues'].append('opaque service state could not be frozen')
             eligible = {f['name'] for f in report['functions'] if f['axes'] and f['status'] == 'resolved'}
-            if requested - eligible:
+            program_families = {family for ty in program_types.values() for family in ty['families']}
+            required = requested | program_families
+            if required - eligible:
                 statuses = {f['name']: f['status'] for f in report['functions']}
                 raise ValueError('requested families are not fully closed and resolved: '+', '.join(
-                    name+' ('+statuses.get(name, 'absent')+')' for name in sorted(requested - eligible)))
-            chosen = requested or eligible
+                    name+' ('+statuses.get(name, 'absent')+')' for name in sorted(required - eligible)))
+            chosen = (requested | program_families) if requested else eligible
             if not chosen and not args.allow_empty:
                 raise ValueError('no fully closed resolved tables to transform')
             families = [f for f in report['functions'] if f['name'] in chosen]
@@ -596,9 +626,10 @@ def main():
             audit.update(state_audit)
             audit['completeness_checks'] = completeness
             audit['opaque_resolutions'] = resolutions
+            audit['closed_program_types'] = [program_types[name] for name in sorted(program_types)]
             manifest = dict(schema='ppchibicc.closed-program.v1', entry=args.entry,
                             target=TARGET, datalayout=LAYOUT, inputs=inputs,
-                            selected_families=sorted(chosen))
+                            selected_families=sorted(chosen), closed_types=sorted(set(args.type)))
             manifest_sha = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
             ident = 1+max(map(int, re.findall(r'^!(\d+) =', text, re.M)), default=-1)
             text += '\n!ppchibicc.closed_program = !{!'+str(ident)+'}\n!'+str(ident)+' = !{!"ppchibicc.closed-program.v1", !"'+manifest_sha+'"}\n'

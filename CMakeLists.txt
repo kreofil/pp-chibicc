@@ -64,7 +64,7 @@ add_custom_command(TARGET ppchibicc_stage1 POST_BUILD
 
 install(TARGETS ppchibicc_stage1 RUNTIME DESTINATION bin)
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/include/" DESTINATION include)
-install(FILES cmake/ppc-static-dispatch.py cmake/ppc-static-state.py cmake/ppc-dispatch-report.py cmake/PpchibiccClosedProgram.cmake
+install(FILES cmake/ppc-static-dispatch.py cmake/ppc-static-state.py cmake/ppc-close-types.py cmake/ppc-dispatch-report.py cmake/PpchibiccClosedProgram.cmake
   DESTINATION share/ppchibicc)
 
 function(add_ppc_test_binaries suite compiler compiler_dependency output_dir out_var)
