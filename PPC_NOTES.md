@@ -1,7 +1,21 @@
-# PPC extension snapshot 35
+# PPC extension snapshot 36
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+Explicit source-open enum/case closure now supports multimethods. Every axis
+must be source-const or selected with --closed-type; an unselected open axis
+rejects the requested closure. Each TU-local coordinate is remapped separately
+and flattened in row-major order using final program extents. Repeated type
+axes, mixed const/open axes and three or more arguments use the same path.
+Actual registration writes are audited against the full tuple; defaults and
+error stubs preserve occupied slots. The complete Cartesian product must fit
+the static-table cell limit before auditing handler registration. Required coverage
+includes unused and zero-tag combinations. A concrete default may arrive from
+an opaque module before or after concrete registrations. CMake TYPES and the
+public flags are unchanged. test/ppc-open-multimethod exercises 4x4, 4x2 and
+4x2x4 matrices across modules. Source-open nullptr/union remain deferred;
+unsized union layouts and ordinary compilation semantics are unchanged.
 
 An explicit --closed-program --closed-type=TAG can close a source-open enum or
 case registry across all supplied IR modules. Shared-header registrations merge
@@ -11,10 +25,10 @@ to preserve the existing numbering for that composition. It remaps TU-local
 handler coordinates, audits/fixes service cells and emits immutable handler
 tables, requiring complete unambiguous coverage (or a real default). Escaping
 state, missing metadata, unsupported effects and conflicting descriptions fail
-the requested build without replacing previous outputs. This first step accepts
+the requested build without replacing previous outputs. The initial step accepted
 named enum/case types used only by families with one polymorphic argument;
-source-open nullptr/union and multimethod closure are deferred. Source const
-semantics and ordinary/unspecified open registries are unchanged. Some source-
+multimethod support is described above. Source const semantics and
+ordinary/unspecified open registries are unchanged. Some source-
 open global-object tag constructors remain, using already fixed tag values.
 CMake TYPES selects registries on the final executable. JSON closed_types and
 audit.closed_program_types record the choice, final indices and covered families.

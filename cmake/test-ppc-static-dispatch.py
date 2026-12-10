@@ -448,9 +448,6 @@ int main(void) { return 0; }
         folder = self.root/'test/ppc-open-static'
         conflict = self.compile_text('open-conflict', '#include "'+str(folder/'types.h')+'"\nOpenShape + { double box; };\n')
         self.freeze([*inputs, conflict], 'open-conflict-result', expected=2, extra=('--type', 'OpenShape'))
-        multimethod = self.compile_text('open-multi', '#include "'+str(folder/'types.h')+'"\n'
-            'int open_pair<OpenColor *a, OpenColor *b>(void) { return 0; }\n')
-        self.freeze([*inputs, multimethod], 'open-multi-result', expected=2, extra=('--type', 'OpenColor'))
         escape = self.compile_text('open-state-escape', 'extern int __ppc_OpenColor_count; int *escape(void){return &__ppc_OpenColor_count;}\n')
         self.freeze([*inputs, escape], 'open-escape-result', expected=2, extra=('--type', 'OpenColor'))
         self.freeze(inputs, 'open-unknown-result', expected=2, extra=('--type', 'UnknownType'))
@@ -519,6 +516,82 @@ int opaque_color(struct OpenColor *x) { return color<x>(); }
         bad = body[:guard.start()]+'br label '+guard[1]+body[guard.end():]
         default.write_text(text.replace(body, bad))
         self.freeze([*inputs, default], 'open-unconditional-default', expected=2, extra=('--type', 'OpenColor'))
+
+    @classmethod
+    def multi_inputs(cls, stem, mode='runtime'):
+        folder = cls.root/'test/ppc-open-multimethod'
+        return [cls.compile_file(folder/(unit+'.c'), stem+'-'+unit, mode) for unit in ('main', 'first', 'second')]
+
+    def test_source_open_multimethod_all_orders_and_dispatch_modes(self):
+        for mode in ('runtime', 'table', 'switch'):
+            inputs = self.multi_inputs('open-multimethod-'+mode, mode)
+            for i, order in enumerate(itertools.permutations(inputs)):
+                stem = 'open-multimethod-'+mode+'-'+str(i)
+                output, report = self.freeze(order, stem, extra=('--type', 'MultiColor', '--type', 'MultiShape'))
+                self.assertEqual(['cross', 'mixed', 'repeated', 'triple'], report['selected_families'])
+                self.assertEqual([8, 16, 16, 32], sorted(row['cell_count'] for row in report['audit']['completeness_checks']))
+                closures = {row['name']: row for row in report['audit']['closed_program_types']}
+                self.assertEqual(['cross', 'mixed', 'repeated', 'triple'], closures['MultiColor']['families'])
+                self.assertEqual(['cross', 'triple'], closures['MultiShape']['families'])
+                self.execute(output, stem, 'open multimethod registry OK\n')
+                baseline = self.out/(stem+'-baseline.ll')
+                run(options.llvm_link, '-S', *order, '-o', baseline)
+                self.execute(baseline, stem+'-baseline', 'open multimethod registry OK\n')
+                for fn in self.reader.functions(output.read_text()):
+                    self.assertFalse(fn.startswith(('__ppc_ctor_101_', '__ppc_ctor_151_', '__ppc_ctor_201_',
+                        '__ppc_ctor_301_', '__ppc_ctor_361_', '__ppc_dtor_151_', '__ppc_dtor_201_')))
+
+    def test_source_open_multimethod_opaque_default(self):
+        folder = self.root/'test/ppc-open-multimethod'
+        main = (folder/'main.c').read_text().replace('#include "types.h"', '#include "'+str(folder/'types.h')+'"')
+        main = main.replace('int cross<MultiColor *left, MultiShape *right>(int bias) {\n'
+                            '  return get_spec_var_index(left)*100+get_spec_var_index(right)*10+bias;\n}', '')
+        main = main.replace('colors[i]*100+shapes[j]*10+3', '80')
+        inputs = [self.compile_text('multi-opaque-main', main), *[
+            self.compile_file(folder/(unit+'.c'), 'multi-opaque-'+unit) for unit in ('first', 'second')]]
+        opaque = self.compile_text('multi-opaque-default', '''
+struct MultiColor; struct MultiShape;
+int cross<struct MultiColor *left, struct MultiShape *right>(int bias) { return 77+bias; }
+int opaque_cross(struct MultiColor *left, struct MultiShape *right) { return cross<left, right>(3); }
+''')
+        for i, order in enumerate(([opaque, *inputs], [*inputs, opaque])):
+            output, report = self.freeze(order, 'multi-opaque-'+str(i), extra=('--type', 'MultiColor', '--type', 'MultiShape'))
+            self.assertIn(dict(name='cross', cell_count=16, coverage='default'), report['audit']['completeness_checks'])
+            self.execute(output, 'multi-opaque-'+str(i), 'open multimethod registry OK\n')
+
+    def test_source_open_multimethod_requires_every_axis_and_bounded_product(self):
+        inputs = self.multi_inputs('multi-bounded')
+        self.freeze(inputs, 'multi-partly-open', expected=2, extra=('--type', 'MultiColor'))
+        self.freeze(inputs, 'multi-large-product', expected=2,
+                    extra=('--type', 'MultiColor', '--type', 'MultiShape', '--max-cells', '16'))
+        extra = self.compile_text('multi-ambiguous', '#include "'+str(self.root/'test/ppc-open-multimethod/types.h')+'"\n'
+            'int repeated<MultiColor.red *left, MultiColor.red *right>(void) { return 999; }\n')
+        self.freeze([*inputs, extra], 'multi-ambiguous-result', expected=2, extra=('--type', 'MultiColor', '--type', 'MultiShape'))
+
+    def test_source_open_multimethod_checks_actual_second_coordinate(self):
+        inputs = self.multi_inputs('multi-slot')
+        original = inputs[1].read_text()
+        body = next(fn['body'] for n, fn in self.reader.functions(original).items()
+                    if n.startswith('__ppc_ctor_301_handler_') and '__ppc_cross_' in fn['body'])
+        changed = body.replace('@"__ppc_MultiShape_box_tag"', '@"__ppc_MultiShape_point_tag"')
+        self.assertNotEqual(body, changed)
+        inputs[1].write_text(original.replace(body, changed))
+        self.freeze(inputs, 'multi-wrong-second-slot', expected=2, extra=('--type', 'MultiColor', '--type', 'MultiShape'))
+
+    def test_source_open_multimethod_complete_matrix_without_default(self):
+        folder = self.root/'test/ppc-closed-completeness'
+        header = (folder/'types.h').read_text().replace(' const ', ' ')
+        main = self.compile_text('open-required-main', header+(folder/'main.c').read_text().replace('#include "types.h"', ''))
+        original = (folder/'handlers.c').read_text().replace('#include "types.h"', '')
+        handlers = self.compile_text('open-required-handlers', header+original)
+        flags = ('--type', 'RequiredLeft', '--type', 'RequiredRight')
+        for i, order in enumerate(([main, handlers], [handlers, main])):
+            output, report = self.freeze(order, 'open-required-'+str(i), extra=flags)
+            self.assertIn(dict(name='required_pair', cell_count=6, coverage='concrete'), report['audit']['completeness_checks'])
+            self.execute(output, 'open-required-'+str(i), '')
+        for i, line in enumerate((original.splitlines()[2], original.splitlines()[3])):
+            missing = self.compile_text('open-required-missing-'+str(i), header+original.replace(line, ''))
+            self.freeze([main, missing], 'open-required-missing-result-'+str(i), expected=2, extra=flags)
 
     def test_unknown_native_dependency(self):
         extra = self.compile_text('external', 'int external_user_module(void);\n'

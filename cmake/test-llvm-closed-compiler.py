@@ -336,6 +336,51 @@ int required_pair<struct RequiredLeft *left, struct RequiredRight *right>(void) 
         report = json.loads((build/'open-static.closed.json').read_text())
         self.assertEqual(['OpenColor', 'OpenShape'], report['closed_types'])
         run(Path(options.cmake).with_name('ctest'), '--test-dir', build, '--output-on-failure')
+
+    def test_source_open_multimethod_source_objects_and_cmake(self):
+        folder = self.root/'test/ppc-open-multimethod'
+        sources = [folder/(unit+'.c') for unit in ('main', 'first', 'second')]
+        objects = []
+        for source in sources:
+            obj = self.out/('multi-'+source.stem+'.o')
+            run(options.compiler, '--closed-program', '-c', source, '-o', obj)
+            objects.append(obj)
+        for level, inputs in (('0', sources), ('2', objects)):
+            exe = self.out/('open-multimethod-O'+level+'.exe')
+            run(options.compiler, '--closed-program', '--closed-type=MultiColor', '--closed-type=MultiShape',
+                '-O'+level, *inputs, '-o', exe)
+            self.assertEqual('open multimethod registry OK\n', run(exe).stdout)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(['cross', 'mixed', 'repeated', 'triple'], report['selected_families'])
+        build = self.out/'multimethod cmake build'
+        run(options.cmake, '-S', folder, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler),
+            '-DPPCHIBICC_CLOSED_MODULE='+str(self.root/'cmake/PpchibiccClosedProgram.cmake'))
+        run(options.cmake, '--build', build)
+        self.assertEqual('open multimethod registry OK\n', run(build/'open-multimethod').stdout)
+        run(Path(options.cmake).with_name('ctest'), '--test-dir', build, '--output-on-failure')
+
+    def test_source_open_multimethod_errors_preserve_output(self):
+        folder = self.root/'test/ppc-open-multimethod'
+        exe = self.out/'open-multimethod-errors.exe'
+        report = Path(str(exe)+'.closed.json')
+        exe.write_text('old executable')
+        report.write_text('old report')
+        sources = [folder/(unit+'.c') for unit in ('main', 'first', 'second')]
+        error = run(options.compiler, '--closed-program', '--closed-type=MultiColor', *sources, '-o', exe, failure=True)
+        self.assertIn('requires all polymorphic arguments to be closed', error.stderr)
+        self.assertIn('--closed-type=MultiShape', error.stderr)
+        # Leave only the concrete red/red implementation: all other 15 cells,
+        # including the unused void/void combination, still require coverage.
+        main = self.source('multi-missing-default', (folder/'main.c').read_text().replace(
+            'int repeated<MultiColor *left, MultiColor *right>(void) {\n'
+            '  return 1000+get_spec_var_index(left)*10+get_spec_var_index(right);\n}', ''))
+        error = run(options.compiler, '--closed-program', '--closed-type=MultiColor', '--closed-type=MultiShape',
+            '-I'+str(folder), main, *sources[1:], '-o', exe, failure=True)
+        self.assertIn("missing required PPC handlers for 'repeated': 15 of 16", error.stderr)
+        self.assertIn('MultiColor.void', error.stderr)
+        self.assertEqual('old executable', exe.read_text())
+        self.assertEqual('old report', report.read_text())
+
     def test_bool_keywords(self):
         for name, expected in (('bool-keywords', 'bool keywords OK\n'),
                                ('ppc-bool', 'PPC bool OK\n')):

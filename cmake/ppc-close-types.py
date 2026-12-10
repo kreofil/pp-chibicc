@@ -159,28 +159,73 @@ def transform(text, core, requested, max_cells):
         if not selected:
             continue
         headers = [row for _, _, row in rows if row[1] == 'family']
-        if len(headers) != 1 or headers[0][5] != 1 or len(axes) != 1 or axes[0][4] != 0:
-            raise ValueError('closing open types currently requires one polymorphic argument: '+family)
-        name = axes[0][5]
-        contexts[name]['families'].append(family)
+        if (len(headers) != 1 or headers[0][5] < 1 or len(axes) != headers[0][5] or
+                {row[4] for row in axes} != set(range(headers[0][5]))):
+            raise ValueError('incomplete registry axes: '+family)
+        axes.sort(key=lambda row: row[4])
+        extents, axis_values = [], dict(program_values)
+        extent = 1
+        for axis in axes:
+            name = axis[5]
+            descriptions = types[name]
+            complete = [row for _, row in descriptions if row[4] != 'opaque']
+            if name in contexts:
+                count = contexts[name]['extent']
+                contexts[name]['families'].append(family)
+            elif complete and all(row[5] for row in complete):
+                count = complete[0][6]
+                if count < 1 or any(row[4:10] != complete[0][4:10] for row in complete):
+                    raise ValueError('incompatible closed type descriptions: '+name)
+                for _, row in descriptions:
+                    if row[10]:
+                        axis_values[row[10]] = 'i32', count-1
+                for _, row in tags[name]:
+                    if not 0 < row[4] < count:
+                        raise ValueError('invalid closed tag index: '+name)
+                    axis_values[row[5]] = 'i32', row[4]
+            else:
+                raise ValueError('closing '+family+' requires all polymorphic arguments to be closed; '
+                                 'select --closed-type='+name)
+            if axis[6] not in {row[10] for _, row in descriptions if row[10]}:
+                raise ValueError('registry count binding disagrees with type: '+name)
+            extents.append(count)
+            extent *= count
+            if extent > max_cells:
+                raise ValueError('closed family exceeds static table cell limit: '+family)
+
+        def flatten(coordinates):
+            index = 0
+            for coordinate, count in zip(coordinates, extents):
+                index = index*count+coordinate
+            return index
+
         for ident, _, row in rows:
             if row[1] != 'handler' or row[4] == '*':
                 continue
-            index = int(row[4])
-            if index and (source, name, index) not in local_indices:
-                raise ValueError('handler has an unknown local specialization: '+family)
+            coordinates = [int(value) for value in row[4].split(',')]
+            if len(coordinates) != len(axes):
+                raise ValueError('handler has invalid coordinate arity: '+family)
+            for i, (axis, index, count) in enumerate(zip(axes, coordinates, extents)):
+                name = axis[5]
+                if name in contexts and index:
+                    key = source, name, index
+                    if key not in local_indices:
+                        raise ValueError('handler has an unknown local specialization: '+family)
+                    coordinates[i] = local_indices[key]
+                if not 0 <= coordinates[i] < count:
+                    raise ValueError('handler has an out-of-range coordinate: '+family)
             values = list(row)
-            values[4] = str(local_indices[source, name, index] if index else 0)
+            values[4] = ','.join(map(str, coordinates))
             update(ident, values)
         # Check the actual slot writes after remapping. Both empty and occupied
         # tables matter: concrete handlers overwrite their slot, defaults and
         # error stubs must fill only holes regardless of constructor order.
-        handlers = [(int(replacements[ident][4][1]), row[5]) for ident, _, row in rows
+        handlers = [(flatten(map(int, replacements[ident][4][1].split(','))), row[5]) for ident, _, row in rows
                     if row[1] == 'handler' and row[4] != '*']
         expected_handlers = set(handlers)
         defaults = [row[5] for _, _, row in rows if row[1] == 'handler' and row[4] == '*']
         fallbacks = [row[4] for _, _, row in rows if row[1] == 'fallback']
-        extent, table = contexts[name]['extent'], headers[0][6]
+        table = headers[0][6]
         seen = []
         for _, _, row in rows:
             if row[1] != 'runtime' or row[4] not in ('handler', 'default', 'stub'):
@@ -188,7 +233,7 @@ def transform(text, core, requested, max_cells):
             role, fn = row[4], row[5]
             core.state.runtime_check(fn, 'ctors', 361 if role == 'stub' else 301, fns, arrays, core)
             for occupied in (False, True):
-                env = dict(program_values, **{table: ('ptr', ('%dispatch', 0))})
+                env = dict(axis_values, **{table: ('ptr', ('%dispatch', 0))})
                 evaluator = core.state.Initializer(fns[fn]['body'], core, env, extent*8)
                 evaluator.sizes['%dispatch'] = extent*8
                 evaluator.zero.add('%dispatch')
