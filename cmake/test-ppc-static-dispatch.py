@@ -593,6 +593,87 @@ int opaque_cross(struct MultiColor *left, struct MultiShape *right) { return cro
             missing = self.compile_text('open-required-missing-'+str(i), header+original.replace(line, ''))
             self.freeze([main, missing], 'open-required-missing-result-'+str(i), expected=2, extra=flags)
 
+    @classmethod
+    def pointer_inputs(cls, stem, mode='runtime'):
+        folder = cls.root/'test/ppc-open-nullptr'
+        main = cls.compile_text(stem+'-main', '#define REPORT_INDICES\n#include "'+str(folder/'main.c')+'"\n', mode)
+        return [main, *[cls.compile_file(folder/(unit+'.c'), stem+'-'+unit, mode) for unit in ('first', 'second')]]
+
+    def test_source_open_nullptr_all_orders_modes_and_payloads(self):
+        for mode in ('runtime', 'table', 'switch'):
+            inputs = self.pointer_inputs('nullptr-'+mode, mode)
+            for i, order in enumerate(itertools.permutations(inputs)):
+                stem = 'nullptr-'+mode+'-'+str(i)
+                output, report = self.freeze(order, stem, extra=('--type', 'Reference', '--type', 'RefMode'))
+                self.assertEqual(['deref', 'pair_refs', 'ref_checked', 'ref_mode'], report['selected_families'])
+                reference = next(r for r in report['audit']['closed_program_types'] if r['name'] == 'Reference')
+                self.assertEqual(('nullptr', 6), (reference['form'], reference['extent']))
+                values = {s['name']: s['index'] for s in reference['specializations']}
+                expected = ' '.join(str(values[k]) for k in ('number', 'point', 'text', 'real', 'indirect'))+'\nopen nullptr registry OK\n'
+                self.execute(output, stem, expected)
+                baseline = self.out/(stem+'-baseline.ll')
+                run(options.llvm_link, '-S', *order, '-o', baseline)
+                self.execute(baseline, stem+'-baseline', expected)
+                self.assertEqual([6, 12, 12, 36], sorted(row['cell_count'] for row in report['audit']['completeness_checks']))
+                for fn in self.reader.functions(output.read_text()):
+                    self.assertFalse(fn.startswith(('__ppc_ctor_101_', '__ppc_ctor_151_', '__ppc_ctor_201_',
+                        '__ppc_ctor_301_', '__ppc_ctor_361_', '__ppc_dtor_151_', '__ppc_dtor_201_')))
+
+    def test_source_open_nullptr_selection_layout_and_product(self):
+        inputs = self.pointer_inputs('nullptr-selection')
+        output, report = self.freeze(inputs, 'nullptr-runtime', extra=('--allow-empty',))
+        self.assertFalse(report['optimization_applied'])
+        self.assertFalse(report['audit']['closed_program_types'])
+        self.freeze(inputs, 'nullptr-open-neighbor', expected=2, extra=('--type', 'Reference'))
+        self.freeze(inputs, 'nullptr-large-product', expected=2,
+                    extra=('--type', 'Reference', '--type', 'RefMode', '--max-cells', '16'))
+        conflict = self.compile_text('nullptr-layout-conflict',
+            'typedef struct Reference { long label; } nullptr { int *number; } Reference;\n')
+        self.freeze([*inputs, conflict], 'nullptr-conflict', expected=2, extra=('--type', 'Reference', '--type', 'RefMode'))
+
+    def test_source_open_nullptr_opaque_default_and_client(self):
+        folder = self.root/'test/ppc-open-nullptr'
+        inputs = [self.compile_file(folder/(unit+'.c'), 'nullptr-opaque-'+unit) for unit in ('main', 'first')]
+        second = self.compile_text('nullptr-opaque-second', '#include "'+str(folder/'types.h')+'"\n'+
+            (folder/'second.c').read_text().replace('#include "types.h"', '').replace(
+            'int deref<Reference.real *value>(void) { return value->label+(int)(*value->real*10); }', ''))
+        opaque = self.compile_text('nullptr-opaque-default', '''
+struct Reference;
+int deref<struct Reference *value>(void) { return 29; }
+int pair_refs<struct Reference *left, struct Reference *right>(void) = 0;
+int opaque_pair(struct Reference *left, struct Reference *right) { return pair_refs<left, right>(); }
+''')
+        for i, order in enumerate(([opaque, *inputs, second], [*inputs, second, opaque])):
+            output, report = self.freeze(order, 'nullptr-opaque-'+str(i), extra=('--type', 'Reference', '--type', 'RefMode'))
+            self.assertIn(dict(name='deref', cell_count=6, coverage='default'), report['audit']['completeness_checks'])
+            self.execute(output, 'nullptr-opaque-'+str(i), 'open nullptr registry OK\n')
+
+    def test_source_open_nullptr_empty_packed_and_aligned(self):
+        source = self.compile_text('nullptr-layouts', '''
+typedef struct EmptyRef {} nullptr {} EmptyRef;
+typedef struct __attribute__((packed)) PackedRef { char label; } nullptr { int *value; } PackedRef;
+typedef struct AlignedRef { _Alignas(32) char label; } nullptr { int *value; } AlignedRef;
+int packed_ref<PackedRef *p>(void) = 0;
+int packed_ref<PackedRef.void *p>(void) { return p->label; }
+int packed_ref<PackedRef.value *p>(void) { return p->label+*p->value; }
+int aligned_ref<AlignedRef *p>(void) = 0;
+int aligned_ref<AlignedRef.void *p>(void) { return p->label; }
+int aligned_ref<AlignedRef.value *p>(void) { return p->label+*p->value; }
+int main(void) {
+  int number = 11;
+  PackedRef.value p = {3, &number};
+  AlignedRef.value a = {7, &number};
+  EmptyRef nil = nullptr;
+  return packed_ref<&p>() != 14 || aligned_ref<&a>() != 18 || nil.void != nullptr ||
+      get_spec_size(EmptyRef) != 1 || get_spec_var_index(get_spec_ptr(EmptyRef, 0)) != 0 ||
+      sizeof(PackedRef) != sizeof(PackedRef.value) || _Alignof(AlignedRef) != 32;
+}
+''')
+        output, report = self.freeze([source], 'nullptr-layouts-result',
+            extra=('--type', 'EmptyRef', '--type', 'PackedRef', '--type', 'AlignedRef'))
+        self.assertEqual([2, 1, 2], [r['extent'] for r in report['audit']['closed_program_types']])
+        self.execute(output, 'nullptr-layouts-result', '')
+
     def test_unknown_native_dependency(self):
         extra = self.compile_text('external', 'int external_user_module(void);\n'
             'int invoke_external(void){return external_user_module();}\n')

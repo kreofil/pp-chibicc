@@ -1,7 +1,19 @@
-# PPC extension snapshot 36
+# PPC extension snapshot 37
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+Explicit --closed-type closure now accepts source-open nullptr generalizations.
+Their fixed pointer payload layout uses the same checked service-state and
+multimethod path as enum/case; no metadata, numbering or object ABI changes
+are needed. Pointer payloads, copies, global initialization and user allocation
+retain ordinary behavior. A nonzero specialization holding nullptr still has
+its specialization tag. Shared-header and separate-extension registrations
+coalesce as before; all participating open axes must be explicitly selected.
+test/ppc-open-nullptr covers typed/void pointers, pointer indirection, arrays,
+copies, null payloads, repeated and mixed multimethods, opaque defaults and
+packed/aligned/empty generalizations. CMake TYPES works unchanged. Source-open
+union closure, especially unsized layouts, remains deferred.
 
 Explicit source-open enum/case closure now supports multimethods. Every axis
 must be source-const or selected with --closed-type; an unselected open axis
@@ -14,7 +26,7 @@ the static-table cell limit before auditing handler registration. Required cover
 includes unused and zero-tag combinations. A concrete default may arrive from
 an opaque module before or after concrete registrations. CMake TYPES and the
 public flags are unchanged. test/ppc-open-multimethod exercises 4x4, 4x2 and
-4x2x4 matrices across modules. Source-open nullptr/union remain deferred;
+4x2x4 matrices across modules. Source-open nullptr support is described above;
 unsized union layouts and ordinary compilation semantics are unchanged.
 
 An explicit --closed-program --closed-type=TAG can close a source-open enum or

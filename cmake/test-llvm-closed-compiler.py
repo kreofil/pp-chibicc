@@ -320,8 +320,7 @@ int required_pair<struct RequiredLeft *left, struct RequiredRight *right>(void) 
         self.assertEqual('old report', report.read_text())
         for extra in ((), ('--closed-program', '-c'), ('--closed-program', '-E'), ('--closed-program', '-M')):
             run(options.compiler, *extra, '--closed-type=OpenColor', folder/'main.c', '-o', exe, failure=True)
-        for definition, name in (('struct P {} nullptr { int *one; };', 'P'),
-                                 ('struct U {} union sizeof(double) { int one; };', 'U')):
+        for definition, name in (('struct U {} union sizeof(double) { int one; };', 'U'),):
             source = self.source('open-unsupported-'+name, definition+'\nint main(void){return 0;}\n')
             error = run(options.compiler, '--closed-program', '--closed-type='+name, source, '-o', exe, failure=True)
             self.assertIn('not supported yet', error.stderr)
@@ -378,6 +377,44 @@ int required_pair<struct RequiredLeft *left, struct RequiredRight *right>(void) 
             '-I'+str(folder), main, *sources[1:], '-o', exe, failure=True)
         self.assertIn("missing required PPC handlers for 'repeated': 15 of 16", error.stderr)
         self.assertIn('MultiColor.void', error.stderr)
+        self.assertEqual('old executable', exe.read_text())
+        self.assertEqual('old report', report.read_text())
+
+    def test_source_open_nullptr_sources_objects_and_cmake(self):
+        folder = self.root/'test/ppc-open-nullptr'
+        sources = [folder/(unit+'.c') for unit in ('main', 'first', 'second')]
+        objects = []
+        for source in sources:
+            obj = self.out/('nullptr-'+source.stem+'.o')
+            run(options.compiler, '--closed-program', '-c', source, '-o', obj)
+            objects.append(obj)
+        for level, inputs in (('0', sources), ('2', objects)):
+            exe = self.out/('open-nullptr-O'+level+'.exe')
+            run(options.compiler, '--closed-program', '--closed-type=Reference', '--closed-type=RefMode',
+                '-O'+level, *inputs, '-o', exe)
+            self.assertEqual('open nullptr registry OK\n', run(exe).stdout)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(['deref', 'pair_refs', 'ref_checked', 'ref_mode'], report['selected_families'])
+            self.assertEqual(['RefMode', 'Reference'], report['closed_types'])
+        build = self.out/'nullptr cmake build'
+        run(options.cmake, '-S', folder, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler),
+            '-DPPCHIBICC_CLOSED_MODULE='+str(self.root/'cmake/PpchibiccClosedProgram.cmake'))
+        run(options.cmake, '--build', build)
+        self.assertEqual('open nullptr registry OK\n', run(build/'open-nullptr').stdout)
+        run(Path(options.cmake).with_name('ctest'), '--test-dir', build, '--output-on-failure')
+
+    def test_source_open_nullptr_missing_handler_preserves_output(self):
+        folder = self.root/'test/ppc-open-nullptr'
+        missing = self.source('nullptr-missing', (folder/'second.c').read_text().replace(
+            'int deref<Reference.real *value>(void) { return value->label+(int)(*value->real*10); }', ''))
+        exe = self.out/'nullptr-missing.exe'
+        report = Path(str(exe)+'.closed.json')
+        exe.write_text('old executable')
+        report.write_text('old report')
+        error = run(options.compiler, '--closed-program', '--closed-type=Reference', '--closed-type=RefMode',
+            '-I'+str(folder), folder/'main.c', folder/'first.c', missing, '-o', exe, failure=True)
+        self.assertIn("missing required PPC handlers for 'deref': 1 of 6", error.stderr)
+        self.assertIn('Reference.real', error.stderr)
         self.assertEqual('old executable', exe.read_text())
         self.assertEqual('old report', report.read_text())
 

@@ -57,7 +57,7 @@ static void usage(int status) {
   fprintf(stderr, "  --ppc-dispatch=auto|runtime|table|switch  guarded closed-family dispatch\n");
   fprintf(stderr, "  --closed-program  build a complete LLVM program; -c stores raw IR objects\n");
   fprintf(stderr, "  --closed-family=NAME  require a resolved closed family (repeatable)\n");
-  fprintf(stderr, "  --closed-type=NAME    close a named enum/case registry at final build\n");
+  fprintf(stderr, "  --closed-type=NAME    close a named enum/case/nullptr registry at final build\n");
   fprintf(stderr, "  --closed-report=PATH  final closure manifest (default: OUTPUT.closed.json)\n");
   fprintf(stderr, "  -O0/-O1/-O2/-O3/-Os/-Oz  LLVM optimization level (default: -O0)\n");
   fprintf(stderr, "  PPCHIBICC_LLVM_OPT / PPCHIBICC_LLVM_LLC override tool paths\n");

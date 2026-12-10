@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Close explicitly selected source-open enum/case registries in linked IR.
+"""Close explicitly selected source-open enum/case/nullptr registries in linked IR.
 
 Numbering follows the original priority-101 initializer order. Descriptions
 from shared headers coalesce by their actual common tag cell, not a TU-local
@@ -48,7 +48,7 @@ def transform(text, core, requested, max_cells):
         if len(layouts) != 1:
             raise ValueError('incompatible open type layouts: '+name)
         form = complete[0][4]
-        if form not in ('case', 'enum'):
+        if form not in ('case', 'enum', 'nullptr'):
             raise ValueError('closing open '+form+' types is not supported yet: '+name)
         counts = {row[10] for _, row in descriptions if row[10]}
         if len(counts) != 1:
