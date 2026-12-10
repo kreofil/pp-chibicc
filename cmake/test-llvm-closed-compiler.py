@@ -320,10 +320,6 @@ int required_pair<struct RequiredLeft *left, struct RequiredRight *right>(void) 
         self.assertEqual('old report', report.read_text())
         for extra in ((), ('--closed-program', '-c'), ('--closed-program', '-E'), ('--closed-program', '-M')):
             run(options.compiler, *extra, '--closed-type=OpenColor', folder/'main.c', '-o', exe, failure=True)
-        for definition, name in (('struct U {} union sizeof(double) { int one; };', 'U'),):
-            source = self.source('open-unsupported-'+name, definition+'\nint main(void){return 0;}\n')
-            error = run(options.compiler, '--closed-program', '--closed-type='+name, source, '-o', exe, failure=True)
-            self.assertIn('not supported yet', error.stderr)
 
     def test_source_open_cmake_targets(self):
         build = self.out/'open cmake build'
@@ -415,6 +411,56 @@ int required_pair<struct RequiredLeft *left, struct RequiredRight *right>(void) 
             '-I'+str(folder), folder/'main.c', folder/'first.c', missing, '-o', exe, failure=True)
         self.assertIn("missing required PPC handlers for 'deref': 1 of 6", error.stderr)
         self.assertIn('Reference.real', error.stderr)
+        self.assertEqual('old executable', exe.read_text())
+        self.assertEqual('old report', report.read_text())
+
+    def test_source_open_union_sources_objects_and_cmake(self):
+        folder = self.root/'test/ppc-open-union'
+        sources = [folder/(unit+'.c') for unit in ('main', 'first', 'second')]
+        objects = []
+        for source in sources:
+            obj = self.out/('union-'+source.stem+'.o')
+            run(options.compiler, '--closed-program', '-c', source, '-o', obj)
+            objects.append(obj)
+        for level, inputs in (('0', sources), ('2', objects)):
+            exe = self.out/('open-union-O'+level+'.exe')
+            run(options.compiler, '--closed-program', '--closed-type=Value', '--closed-type=ValueMode',
+                '-O'+level, *inputs, '-o', exe)
+            self.assertEqual('open union registry OK\n', run(exe).stdout)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(['value_code', 'value_link', 'value_mode', 'value_pair', 'value_view'], report['selected_families'])
+        build = self.out/'union cmake build'
+        run(options.cmake, '-S', folder, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler),
+            '-DPPCHIBICC_CLOSED_MODULE='+str(self.root/'cmake/PpchibiccClosedProgram.cmake'))
+        run(options.cmake, '--build', build)
+        self.assertEqual('open union registry OK\n', run(build/'open-union').stdout)
+        run(Path(options.cmake).with_name('ctest'), '--test-dir', build, '--output-on-failure')
+
+    def test_source_open_union_errors_preserve_output(self):
+        exe = self.out/'union-errors.exe'
+        report = Path(str(exe)+'.closed.json')
+        exe.write_text('old executable')
+        report.write_text('old report')
+        first = self.source('reserve-first', 'typedef struct Reserve { _Alignas(32) char common; } union sizeof(8,8) '
+            '{ int number; } Reserve;\nint main(void){return 0;}\n')
+        second = self.source('reserve-second', 'typedef struct Reserve { _Alignas(32) char common; } union sizeof(16,8) '
+            '{ int number; } Reserve;\n')
+        error = run(options.compiler, '--closed-program', '--closed-type=Reserve', first, second, '-o', exe, failure=True)
+        self.assertIn('incompatible union storage descriptions', error.stderr)
+        folder = self.root/'test/ppc-open-union'
+        missing = self.source('union-missing-handler', (folder/'second.c').read_text().replace(
+            'int value_code<Value.real *value>(void) { return value->label+(int)(value->real*10); }', ''))
+        error = run(options.compiler, '--closed-program', '--closed-type=Value', '--closed-type=ValueMode',
+            '-I'+str(folder), folder/'main.c', folder/'first.c', missing, '-o', exe, failure=True)
+        self.assertIn("missing required PPC handlers for 'value_code': 1 of 6", error.stderr)
+        self.assertIn('Value.real', error.stderr)
+        for name, definition, needle in (
+            ('TooBig', 'struct TooBig {} union sizeof(8,8) { long values[2]; };', 'exceeds fixed storage size'),
+            ('TooAligned', 'struct TooAligned {} union sizeof(8,4) { double value; };', 'exceeds fixed storage alignment'),
+            ('NoStorage', 'struct NoStorage {} union { int value; };', 'extensible PPC union generalization requires sizeof storage')):
+            source = self.source('union-invalid-'+name, definition+'\nint main(void){return 0;}\n')
+            error = run(options.compiler, '--closed-program', '--closed-type='+name, source, '-o', exe, failure=True)
+            self.assertIn(needle, error.stderr)
         self.assertEqual('old executable', exe.read_text())
         self.assertEqual('old report', report.read_text())
 

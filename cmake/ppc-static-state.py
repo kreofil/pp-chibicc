@@ -185,7 +185,8 @@ def records(text, core):
     result = []
     shapes = {'type': ['string']*5+['i1']+['i32']*3+['string', 'ptr', 'ptr'],
               'tag': ['string']*4+['i32', 'ptr'],
-              'runtime': ['string']*5+['ptr'], 'object': ['string']*3+['ptr']*2+['i1']}
+              'runtime': ['string']*5+['ptr'], 'object': ['string']*3+['ptr']*2+['i1'],
+              'union-storage': ['string']*4+['i1']+['i32']*3}
     for ident in re.findall(r'!(\d+)', root[1]):
         if ident not in nodes:
             raise ValueError('missing static-state metadata node')
@@ -196,6 +197,35 @@ def records(text, core):
         values = core.dispatch.values(fields, ' '.join(shapes[kind]))
         result.append((ident, values))
     return result
+
+
+def union_layout(name, descriptions, storage, require_explicit=False):
+    """Check reserved storage separately from total object size/alignment.
+
+    Legacy const unions remain usable without this additive record. Explicit
+    closure of source-open unions needs a proof from every complete view.
+    """
+    complete = {row[2]: row for row in descriptions if row[4] == 'union'}
+    by_source = {}
+    for row in storage:
+        if row[2] not in complete or row[2] in by_source:
+            raise ValueError('invalid union storage ownership: '+name)
+        explicit, capacity, align, offset = row[4:8]
+        ty = complete[row[2]]
+        if (explicit not in (0, 1) or capacity < 0 or (explicit and not capacity) or
+                align < 1 or align & (align-1) or capacity % align or offset < 4 or offset % align or
+                offset+capacity > ty[7] or ty[8] < align or ty[8] % align):
+            raise ValueError('invalid union storage layout: '+name)
+        by_source[row[2]] = row
+    if len({tuple(row[5:8]) for row in storage}) > 1:
+        raise ValueError('incompatible union storage descriptions: '+name)
+    if require_explicit and (set(complete) != set(by_source) or not all(row[4] for row in storage)):
+        raise ValueError('closing open union requires explicit sizeof storage metadata from every definition: '+
+                         name+'; rebuild all user modules')
+    if not storage or set(complete) != set(by_source):
+        return None
+    row = storage[0]
+    return dict(size=row[5], align=row[6], offset=row[7])
 
 
 def runtime_check(name, kind, priority, fns, arrays, core):
@@ -244,6 +274,7 @@ def transform(text, core, max_cells, program_types=None):
     meta = records(text, core)
     fns, arrays = core.functions(text), core.initializers(text)
     types, tags, runtimes, objects = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list)
+    unions = defaultdict(list)
     for ident, row in meta:
         kind = row[1]
         if kind == 'type':
@@ -252,7 +283,9 @@ def transform(text, core, max_cells, program_types=None):
             tags[row[3]].append((row[4], row[5]))
         elif kind == 'runtime':
             runtimes[row[3]].append((row[4], row[5]))
-        else:
+        elif kind == 'union-storage':
+            unions[row[3]].append(row)
+        elif kind == 'object':
             objects[row[3]].append((row[4], row[5]))
     edits, removed, frozen, retained, static_objects = [], set(), [], [], []
     all_symbols = set(core.globals_in(text))
@@ -264,6 +297,8 @@ def transform(text, core, max_cells, program_types=None):
             continue
         if any(row[4:10] != closed[0][4:10] for row in complete):
             raise ValueError('incompatible closed type descriptions: '+name)
+        if closed[0][4] == 'union':
+            union_layout(name, descriptions, unions[name])
         extent = closed[0][6]
         if not 0 < extent <= max_cells:
             retained.append(dict(type=name, reason='static-state cell limit'))

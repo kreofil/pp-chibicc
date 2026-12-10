@@ -1,7 +1,21 @@
-# PPC extension snapshot 37
+# PPC extension snapshot 38
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+Explicit --closed-type closure now supports source-open union generalizations
+with sizeof storage, including mixed and repeated multimethods. An additive
+union-storage record in ppchibicc.state.v1 describes explicit reservation,
+effective capacity/alignment and payload offset. Every complete open-union
+view must supply this proof. Matching total object size/alignment alone is
+insufficient: padding can hide different reserves or payload offsets. Known
+const-union storage descriptions are also checked; older const IR without this
+record keeps its prior support. Equivalent type/numeric storage spellings are
+accepted by effective layout. JSON closed_program_types includes storage for
+newly closed unions. test/ppc-open-union covers values, arrays, copies, globals,
+allocation, 6x6 / 6x2 / 2x6x2 tables and opaque defaults. Frontend size/alignment
+limits, ordinary compilation, object/registration ABI and source const rules
+are unchanged. Source-open union without sizeof remains unsupported.
 
 Explicit --closed-type closure now accepts source-open nullptr generalizations.
 Their fixed pointer payload layout uses the same checked service-state and
@@ -12,8 +26,8 @@ its specialization tag. Shared-header and separate-extension registrations
 coalesce as before; all participating open axes must be explicitly selected.
 test/ppc-open-nullptr covers typed/void pointers, pointer indirection, arrays,
 copies, null payloads, repeated and mixed multimethods, opaque defaults and
-packed/aligned/empty generalizations. CMake TYPES works unchanged. Source-open
-union closure, especially unsized layouts, remains deferred.
+packed/aligned/empty generalizations. CMake TYPES works unchanged. Sized union
+closure is described above; source-open unsized layouts remain deferred.
 
 Explicit source-open enum/case closure now supports multimethods. Every axis
 must be source-const or selected with --closed-type; an unselected open axis

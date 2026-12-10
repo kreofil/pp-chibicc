@@ -1585,6 +1585,16 @@ static int llvm_state_metadata(FILE *out, int id, char *source) {
             extent, ty->size, ty->align, llvm_metadata_string(shape),
             ty->ppc_count_var ? llvm_global_name(ty->ppc_count_var->name) : "null",
             ty->ppc_spec_ptr_tags_var ? llvm_global_name(ty->ppc_spec_ptr_tags_var->name) : "null");
+    if (ty->is_ppc_union_generalization && ty->size >= 0) {
+      Member *storage = ty->members;
+      while (storage && !storage->is_ppc_union_storage)
+        storage = storage->next;
+      if (!storage)
+        error("LLVM backend: PPC union storage member is missing");
+      fprintf(out, "!%d = !{!\"ppchibicc.state.v1\", !\"union-storage\", %s, %s, i1 %s, i32 %d, i32 %d, i32 %d}\n",
+              id++, source, name, ty->ppc_union_has_explicit_storage ? "true" : "false",
+              ty->ppc_union_payload_size, ty->ppc_union_payload_align, storage->offset);
+    }
     for (Member *m = ty->ppc_specs; m; m = m->next)
       if (m->ppc_tag_var)
         fprintf(out, "!%d = !{!\"ppchibicc.state.v1\", !\"tag\", %s, %s, i32 %d, ptr %s}\n",

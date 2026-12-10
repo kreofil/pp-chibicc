@@ -534,7 +534,7 @@ def main():
     parser.add_argument('--allow-empty', action='store_true', help='permit a complete program without eligible tables')
     parser.add_argument('--quiet', action='store_true')
     parser.add_argument('--family', action='append', default=[], help='require transformation of this family')
-    parser.add_argument('--type', action='append', default=[], help='close a named source-open enum/case/nullptr registry (all family arguments must be closed)')
+    parser.add_argument('--type', action='append', default=[], help='close a named source-open PPC registry (union requires sizeof; all family arguments must be closed)')
     parser.add_argument('--entry', default='main')
     parser.add_argument('-o', '--output', required=True, type=Path)
     parser.add_argument('--report', type=Path)

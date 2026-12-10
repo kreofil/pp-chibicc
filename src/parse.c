@@ -3825,6 +3825,7 @@ static void ppc_mark_union_generalization(Type *base, Token *tok,
   }
 
   base->is_ppc_union_generalization = true;
+  base->ppc_union_has_explicit_storage = storage.is_present;
   base->ppc_union_payload_size = storage.size;
   base->ppc_union_payload_align = storage.align;
   ensure_ppc_tag_member(base);

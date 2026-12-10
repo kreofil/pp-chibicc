@@ -674,6 +674,106 @@ int main(void) {
         self.assertEqual([2, 1, 2], [r['extent'] for r in report['audit']['closed_program_types']])
         self.execute(output, 'nullptr-layouts-result', '')
 
+    @classmethod
+    def union_inputs(cls, stem, mode='runtime'):
+        folder = cls.root/'test/ppc-open-union'
+        main = cls.compile_text(stem+'-main', '#define REPORT_INDICES\n#include "'+str(folder/'main.c')+'"\n', mode)
+        return [main, *[cls.compile_file(folder/(unit+'.c'), stem+'-'+unit, mode) for unit in ('first', 'second')]]
+
+    @classmethod
+    def drop_union_storage(cls, text):
+        ids = {ident for ident, row in cls.reader.state.records(text, cls.reader) if row[1] == 'union-storage'}
+        root = re.search(r'^!ppchibicc\.state = !\{([^\n]*)\}\n', text, re.M)
+        kept = [ident for ident in re.findall(r'!(\d+)', root[1]) if ident not in ids]
+        text = text[:root.start()]+'!ppchibicc.state = !{'+', '.join('!'+ident for ident in kept)+'}\n'+text[root.end():]
+        return re.sub(r'^!(\d+) = [^\n]*\n', lambda m: '' if m[1] in ids else m[0], text, flags=re.M)
+
+    def test_source_open_union_all_orders_modes_and_payloads(self):
+        for mode in ('runtime', 'table', 'switch'):
+            inputs = self.union_inputs('union-'+mode, mode)
+            for i, order in enumerate(itertools.permutations(inputs)):
+                stem = 'union-'+mode+'-'+str(i)
+                output, report = self.freeze(order, stem, extra=('--type', 'Value', '--type', 'ValueMode'))
+                self.assertEqual(['value_code', 'value_link', 'value_mode', 'value_pair', 'value_view'], report['selected_families'])
+                union = next(r for r in report['audit']['closed_program_types'] if r['name'] == 'Value')
+                self.assertEqual(('union', 6), (union['form'], union['extent']))
+                self.assertEqual(dict(size=32, align=16, offset=16), union['storage'])
+                values = {s['name']: s['index'] for s in union['specializations']}
+                expected = ' '.join(str(values[k]) for k in ('number', 'point', 'text', 'real', 'numbers'))+'\nopen union registry OK\n'
+                self.execute(output, stem, expected)
+                baseline = self.out/(stem+'-baseline.ll')
+                run(options.llvm_link, '-S', *order, '-o', baseline)
+                self.execute(baseline, stem+'-baseline', expected)
+                self.assertEqual([6, 12, 12, 24, 36], sorted(row['cell_count'] for row in report['audit']['completeness_checks']))
+                for fn in self.reader.functions(output.read_text()):
+                    self.assertFalse(fn.startswith(('__ppc_ctor_101_', '__ppc_ctor_151_', '__ppc_ctor_201_',
+                        '__ppc_ctor_301_', '__ppc_ctor_361_', '__ppc_dtor_151_', '__ppc_dtor_201_')))
+
+    def test_source_open_union_equivalent_storage_spellings(self):
+        folder = self.root/'test/ppc-open-union'
+        inputs = [self.compile_text('union-spelling-'+unit, '#define VALUE_STORAGE '+spelling+'\n#include "'+str(folder/(unit+'.c'))+'"\n')
+                  for unit, spelling in (('main', 'sizeof(ValueStorage)'), ('first', 'sizeof(25)'), ('second', 'sizeof(32, 16)'))]
+        output, report = self.freeze(inputs, 'union-spellings-result', extra=('--type', 'Value', '--type', 'ValueMode'))
+        self.execute(output, 'union-spellings-result', 'open union registry OK\n')
+
+    def test_source_open_union_equal_object_layout_does_not_hide_reserve_conflicts(self):
+        cases = [('8, 8', '16, 8', 'char common', 'char common'),
+                 ('16, 8', '16, 16', 'char common', 'char common'),
+                 ('8, 8', '8, 8', 'char common', 'char common[9]')]
+        for i, (first, second, field1, field2) in enumerate(cases):
+            inputs = [self.compile_text('union-collision-'+str(i)+'-'+str(j),
+                'typedef struct Reserve { _Alignas(32) '+field+'; } union sizeof('+storage+') { int number; } Reserve;\n'+
+                ('int main(void){return 0;}\n' if j == 0 else ''))
+                for j, (storage, field) in enumerate(((first, field1), (second, field2)))]
+            rows = [row for path in inputs for _, row in self.reader.state.records(path.read_text(), self.reader)]
+            types = [row for row in rows if row[1] == 'type']
+            self.assertEqual(types[0][7:9], types[1][7:9])
+            with self.assertRaisesRegex(ValueError, 'incompatible union storage descriptions'):
+                self.reader.state.union_layout('Reserve', types, [row for row in rows if row[1] == 'union-storage'], True)
+            self.freeze(inputs, 'union-collision-result-'+str(i), expected=2, extra=('--type', 'Reserve', '--allow-empty'))
+
+    def test_source_open_union_requires_storage_metadata(self):
+        inputs = self.union_inputs('union-metadata')
+        original = inputs[2].read_text()
+        inputs[2].write_text(self.drop_union_storage(original))
+        self.freeze(inputs, 'union-missing-storage', expected=2, extra=('--type', 'Value', '--type', 'ValueMode'))
+        ident = next(ident for ident, row in self.reader.state.records(original, self.reader) if row[1] == 'union-storage')
+        match = re.search('^!'+ident+r' = [^\n]*\n', original, re.M)
+        changed = match[0].replace('i1 true', 'i1 false')
+        self.assertNotEqual(match[0], changed)
+        inputs[2].write_text(original[:match.start()]+changed+original[match.end():])
+        self.freeze(inputs, 'union-no-explicit-storage', expected=2, extra=('--type', 'Value', '--type', 'ValueMode'))
+        inputs[2].write_text(original)
+        self.freeze(inputs, 'union-open-neighbor', expected=2, extra=('--type', 'Value'))
+        self.freeze(inputs, 'union-product-limit', expected=2, extra=('--type', 'Value', '--type', 'ValueMode', '--max-cells', '16'))
+
+    def test_source_open_union_opaque_default(self):
+        folder = self.root/'test/ppc-open-union'
+        inputs = [self.compile_file(folder/(unit+'.c'), 'union-opaque-'+unit) for unit in ('main', 'first')]
+        second = self.compile_text('union-opaque-second', '#include "'+str(folder/'types.h')+'"\n'+
+            (folder/'second.c').read_text().replace('#include "types.h"', '').replace(
+            'int value_code<Value.real *value>(void) { return value->label+(int)(value->real*10); }', ''))
+        opaque = self.compile_text('union-opaque-default', '''
+struct Value;
+int value_code<struct Value *value>(void) { return 29; }
+int value_pair<struct Value *left, struct Value *right>(void) = 0;
+int opaque_value_pair(struct Value *left, struct Value *right) { return value_pair<left, right>(); }
+''')
+        for i, order in enumerate(([opaque, *inputs, second], [*inputs, second, opaque])):
+            output, report = self.freeze(order, 'union-opaque-'+str(i), extra=('--type', 'Value', '--type', 'ValueMode'))
+            self.assertIn(dict(name='value_code', cell_count=6, coverage='default'), report['audit']['completeness_checks'])
+            self.execute(output, 'union-opaque-'+str(i), 'open union registry OK\n')
+
+    def test_legacy_inferred_const_union_remains_supported(self):
+        source = self.compile_text('union-legacy-const', '''
+typedef struct AutoUnion {} union { int number; double real; } const AutoUnion;
+int auto_union<AutoUnion *value>(void) { return 7; }
+int main(void) { AutoUnion.number number = 3; return auto_union<&number>() != 7; }
+''')
+        source.write_text(self.drop_union_storage(source.read_text()))
+        output, report = self.freeze([source], 'union-legacy-const-result', extra=('--type', 'AutoUnion'))
+        self.execute(output, 'union-legacy-const-result', '')
+
     def test_unknown_native_dependency(self):
         extra = self.compile_text('external', 'int external_user_module(void);\n'
             'int invoke_external(void){return external_user_module();}\n')

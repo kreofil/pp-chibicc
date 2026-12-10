@@ -430,6 +430,7 @@ struct Type {
   bool is_ppc_pointer_generalization;
   bool is_ppc_union_generalization;
   bool is_ppc_const_generalization;
+  bool ppc_union_has_explicit_storage;
   int ppc_union_payload_size;
   int ppc_union_payload_align;
   Member *ppc_default_spec;

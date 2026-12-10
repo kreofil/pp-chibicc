@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Close explicitly selected source-open enum/case/nullptr registries in linked IR.
+"""Close explicitly selected source-open PPC registries in linked IR.
 
 Numbering follows the original priority-101 initializer order. Descriptions
 from shared headers coalesce by their actual common tag cell, not a TU-local
@@ -16,6 +16,7 @@ def transform(text, core, requested, max_cells):
     core = SimpleNamespace(**core)
     records = core.state.records(text, core)
     types, tags, runtime = defaultdict(list), defaultdict(list), defaultdict(list)
+    unions = defaultdict(list)
     for ident, row in records:
         if row[1] == 'type':
             types[row[3]].append((ident, row))
@@ -23,6 +24,8 @@ def transform(text, core, requested, max_cells):
             tags[row[3]].append((ident, row))
         elif row[1] == 'runtime':
             runtime[row[3]].append((ident, row))
+        elif row[1] == 'union-storage':
+            unions[row[3]].append(row)
     registry = core.registry_records(text)
     groups = defaultdict(list)
     for item in registry:
@@ -48,8 +51,9 @@ def transform(text, core, requested, max_cells):
         if len(layouts) != 1:
             raise ValueError('incompatible open type layouts: '+name)
         form = complete[0][4]
-        if form not in ('case', 'enum', 'nullptr'):
+        if form not in ('case', 'enum', 'nullptr', 'union'):
             raise ValueError('closing open '+form+' types is not supported yet: '+name)
+        storage = core.state.union_layout(name, [row for _, row in descriptions], unions[name], True) if form == 'union' else None
         counts = {row[10] for _, row in descriptions if row[10]}
         if len(counts) != 1:
             raise ValueError('incompatible open count bindings: '+name)
@@ -63,6 +67,9 @@ def transform(text, core, requested, max_cells):
                 if len(fields) != 6 or not fields[0].isdigit():
                     raise ValueError('invalid specialization description: '+name)
                 index, label, payload = int(fields[0]), fields[1], tuple(fields[2:])
+                if storage and (int(payload[1]) < 0 or int(payload[1]) > storage['size'] or
+                                int(payload[2]) < 1 or int(payload[2]) > storage['align']):
+                    raise ValueError('specialization exceeds union storage: '+name+'.'+label)
                 if index == 0:
                     zero_payloads.add(part)
                     continue
@@ -147,6 +154,8 @@ def transform(text, core, requested, max_cells):
             numbering='linked-constructor-order', families=[],
             specializations=[dict(index=0, name=zero.split(':', 1)[1])]+[
                 dict(index=env[n][1], name=labels[n]) for n in ordered])
+        if storage:
+            contexts[name]['storage'] = storage
 
     if contexts:
         for _, row in core.metadata(text):
