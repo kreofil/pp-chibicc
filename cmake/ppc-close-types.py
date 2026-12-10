@@ -10,6 +10,27 @@ from types import SimpleNamespace
 import re
 
 
+def select_types(text, core, selectors):
+    """Expand -all after linking; a type named all remains an ordinary name."""
+    requested = set(selectors)
+    if '-all' not in requested:
+        return requested
+    core = SimpleNamespace(**core)
+    catalog = {row[3] for _, row in core.state.records(text, core) if row[1] == 'type'}
+    registry = core.registry_records(text)
+    views = {(row[2], row[3]) for _, _, row in registry}
+    axes = {row[5] for _, _, row in registry if row[1] == 'axis'}
+    for _, row in core.metadata(text):
+        if row[1] == ('string', 'axis'):
+            axes.add(row[5][1])
+        elif row[1] == ('string', 'excluded') and (row[2][1], row[3][1]) not in views:
+            raise ValueError('-all requires registry metadata for '+row[3][1]+'; rebuild all user modules')
+    if axes-catalog:
+        raise ValueError('-all requires type metadata for '+', '.join(sorted(axes-catalog))+
+                         '; rebuild all user modules')
+    return requested-{'-all'} | catalog
+
+
 def transform(text, core, requested, max_cells):
     if not requested:
         return text, {}

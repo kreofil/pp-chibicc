@@ -1,7 +1,18 @@
-# PPC extension snapshot 38
+# PPC extension snapshot 39
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+--closed-type=-all expands to every PPC generalization described by the linked
+program, including source-const and opaque views. The ordinary selector all
+still means the literal struct tag all. CMake accepts TYPES -all; the table-mode
+example defaults to it and offers PPC_CLOSED_TYPES for explicit lists. Repeated
+selectors coalesce; named additions are still checked. Incomplete definitions,
+missing PPC metadata and unsupported requested closure remain errors; plain C
+without PPC types is a no-op. The compiler passes attached --type=VALUE arguments
+so a leading dash is preserved by argparse. JSON closed_type_selectors records
+the request; closed_types records the expanded names. Existing size/coverage
+limits and source const/object/registration ABI rules are unchanged.
 
 Explicit --closed-type closure now supports source-open union generalizations
 with sizeof storage, including mixed and repeated multimethods. An additive

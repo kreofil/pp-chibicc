@@ -785,6 +785,76 @@ int main(void) { AutoUnion.number number = 3; return auto_union<&number>() != 7;
         foreign.write_bytes(b'not an LLVM translation unit')
         self.freeze(self.base+[foreign], 'native-blocked', expected=2)
 
+    def test_all_type_selector_covers_every_supported_form(self):
+        examples = [('ppc-open-static', 'open static registry OK\n'),
+                    ('ppc-open-multimethod', 'open multimethod registry OK\n'),
+                    ('ppc-open-nullptr', 'open nullptr registry OK\n'),
+                    ('ppc-open-union', 'open union registry OK\n')]
+        for folder, expected in examples:
+            inputs = [self.compile_file(self.root/'test'/folder/(unit+'.c'), 'all-'+folder+'-'+unit)
+                      for unit in ('main', 'first', 'second')]
+            names = sorted({row[3] for path in inputs for _, row in self.reader.state.records(path.read_text(), self.reader)
+                            if row[1] == 'type'})
+            output, report = self.freeze(inputs, 'all-'+folder, extra=('--type=-all',))
+            self.assertEqual(['-all'], report['closed_type_selectors'])
+            self.assertEqual(names, report['closed_types'])
+            self.assertTrue(set(names) <= set(report['audit']['static_types']))
+            self.execute(output, 'all-'+folder, expected)
+        # Fully source-const families use dispatch axes rather than registry
+        # axes; the selector must resolve their catalog in the same way.
+        output, report = self.freeze(self.base, 'all-source-const', extra=('--type=-all',))
+        names = sorted({row[3] for path in self.base for _, row in self.reader.state.records(path.read_text(), self.reader)
+                        if row[1] == 'type'})
+        self.assertEqual(names, report['closed_types'])
+        self.execute(output, 'all-source-const', 'closed registry OK\n')
+
+    def test_all_type_selector_preserves_literal_all_and_combines_with_names(self):
+        source = self.compile_text('type-named-all', '''
+typedef struct all {} enum { one } all;
+typedef struct Other {} case { void one; } Other;
+int pick_all<all *value>(void) { return 1; }
+int pick_other<Other *value>(void) { return 2; }
+int main(void) { all.one a; Other.one b; return pick_all<&a>() != 1 || pick_other<&b>() != 2; }
+''')
+        output, report = self.freeze([source], 'literal-all-only', extra=('--type=all',))
+        self.assertEqual(['all'], report['closed_types'])
+        self.assertEqual(['pick_all'], report['selected_families'])
+        self.execute(output, 'literal-all-only', '')
+        for i, flags in enumerate((('--type=-all',), ('--type=-all', '--type=all', '--type=-all'))):
+            output, report = self.freeze([source], 'literal-and-all-'+str(i), extra=flags)
+            self.assertEqual(['Other', 'all'], report['closed_types'])
+            self.assertEqual(['pick_all', 'pick_other'], report['selected_families'])
+            self.execute(output, 'literal-and-all-'+str(i), '')
+        self.freeze([source], 'all-with-unknown-name', expected=2, extra=('--type=-all', '--type=Unknown'))
+
+    def test_all_type_selector_rejects_incomplete_and_legacy_catalogs(self):
+        source = self.compile_text('all-opaque-only', '''
+struct Missing;
+int missing<struct Missing *value>(void) = 0;
+int main(void) { return 0; }
+''')
+        self.freeze([source], 'all-opaque-fails', expected=2, extra=('--type=-all', '--allow-empty'))
+        source = self.compile_text('all-legacy', '''
+typedef struct Choice {} enum { one } Choice;
+int choose<Choice *value>(void) { return 1; }
+int main(void) { Choice.one value; return choose<&value>() != 1; }
+''')
+        original = source.read_text()
+        for kind in ('state', 'registry'):
+            root = re.search(r'^!ppchibicc\.'+kind+r' = !\{([^\n]*)\}\n', original, re.M)
+            ids = set(re.findall(r'!(\d+)', root[1]))
+            text = original[:root.start()]+original[root.end():]
+            source.write_text(re.sub(r'^!(\d+) = [^\n]*\n', lambda m: '' if m[1] in ids else m[0], text, flags=re.M))
+            self.freeze([source], 'all-no-'+kind, expected=2, extra=('--type=-all', '--allow-empty'))
+
+    def test_all_type_selector_is_a_noop_for_plain_c(self):
+        source = self.compile_text('all-plain-c', 'int main(void) { return 0; }\n')
+        output, report = self.freeze([source], 'all-plain-c-result', extra=('--type=-all', '--allow-empty'))
+        self.assertEqual([], report['closed_types'])
+        self.assertEqual(['-all'], report['closed_type_selectors'])
+        self.assertFalse(report['optimization_applied'])
+        self.execute(output, 'all-plain-c-result', '')
+
     def test_table_writes_and_address_escapes(self):
         prefix = 'extern void **__ppc_registry_combine_table;\n'
         bodies = ['void touch(void){__ppc_registry_combine_table=0;}',

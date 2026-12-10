@@ -534,7 +534,7 @@ def main():
     parser.add_argument('--allow-empty', action='store_true', help='permit a complete program without eligible tables')
     parser.add_argument('--quiet', action='store_true')
     parser.add_argument('--family', action='append', default=[], help='require transformation of this family')
-    parser.add_argument('--type', action='append', default=[], help='close a named source-open PPC registry (union requires sizeof; all family arguments must be closed)')
+    parser.add_argument('--type', action='append', default=[], help='close a named PPC registry; --type=-all selects every described type (open union requires sizeof)')
     parser.add_argument('--entry', default='main')
     parser.add_argument('-o', '--output', required=True, type=Path)
     parser.add_argument('--report', type=Path)
@@ -594,10 +594,12 @@ def main():
             linked = work / 'linked.ll'
             run(args.llvm_link, '-S', *modules, '-o', linked)
             run(args.llvm_opt, '-passes=verify', '-disable-output', linked)
-            text, program_types = type_closure.transform(linked.read_text(), globals(), set(args.type), args.max_cells)
+            type_selectors = set(args.type)
+            selected_types = type_closure.select_types(linked.read_text(), globals(), type_selectors)
+            text, program_types = type_closure.transform(linked.read_text(), globals(), selected_types, args.max_cells)
             text, state_audit = state.transform(text, globals(), args.max_cells, program_types)
-            if set(args.type)-set(state_audit['static_types']):
-                failures = [r for r in state_audit['retained_state'] if r.get('type') in args.type]
+            if selected_types-set(state_audit['static_types']):
+                failures = [r for r in state_audit['retained_state'] if r.get('type') in selected_types]
                 raise ValueError('requested type state could not be frozen: '+json.dumps(failures, ensure_ascii=False))
             text, opaque_runtime, resolutions = resolve_opaque(text, state_audit['static_types'])
             linked.write_text(text)
@@ -629,7 +631,8 @@ def main():
             audit['closed_program_types'] = [program_types[name] for name in sorted(program_types)]
             manifest = dict(schema='ppchibicc.closed-program.v1', entry=args.entry,
                             target=TARGET, datalayout=LAYOUT, inputs=inputs,
-                            selected_families=sorted(chosen), closed_types=sorted(set(args.type)))
+                            selected_families=sorted(chosen), closed_types=sorted(selected_types),
+                            closed_type_selectors=sorted(type_selectors))
             manifest_sha = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
             ident = 1+max(map(int, re.findall(r'^!(\d+) =', text, re.M)), default=-1)
             text += '\n!ppchibicc.closed_program = !{!'+str(ident)+'}\n!'+str(ident)+' = !{!"ppchibicc.closed-program.v1", !"'+manifest_sha+'"}\n'

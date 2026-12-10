@@ -44,6 +44,7 @@ function(ppchibicc_enable_closed_program target)
     target_link_options("${target}" PRIVATE "--closed-family=${family}")
   endforeach()
   foreach(type IN LISTS CLOSED_TYPES)
+    # -all is a selector, while all remains a valid struct tag.
     target_link_options("${target}" PRIVATE "--closed-type=${type}")
   endforeach()
   if(CLOSED_REPORT)

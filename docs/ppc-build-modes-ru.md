@@ -14,6 +14,10 @@
 полиморфные аргументы** и однозначно определены обработчики всех комбинаций.
 Допустим настоящий общий обработчик по умолчанию.
 
+Вместо списка можно использовать `--closed-type=-all` или CMake `TYPES -all`:
+выбираются все обобщения из метаданных переданных модулей. Обычное значение
+`all` сохраняет смысл структурной метки типа, если она так названа.
+
 В одной закрытой программе могут сочетаться статические и динамические семьи:
 невыбранные открытые типы и неподходящие для преобразования семьи сохраняют
 runtime-поддержку. Явный запрос через `--closed-type` или `--closed-family`
@@ -77,15 +81,16 @@ build/union-runtime
 
 ```sh
 bin/ppchibicc --closed-program --ppc-dispatch=runtime -O2 \
-  --closed-type=Value --closed-type=ValueMode \
+  --closed-type=-all \
   test/ppc-open-union/main.c test/ppc-open-union/first.c \
   test/ppc-open-union/second.c -o build/union-static
 build/union-static
 ```
 
-LLVM выбирается автоматически. Здесь `Value` и `ValueMode` объявлены без
-`const`, поэтому они перечислены явно. Типы `ValueView` и `ValueLink` уже
-имеют `const`. Для этой программы преобразуются все пять семей; требуемые
+LLVM выбирается автоматически. Общий параметр выбирает `Value`, `ValueMode`,
+`ValueView` и `ValueLink`. Также допустим прежний список
+`--closed-type=Value --closed-type=ValueMode`: типы `ValueView` и `ValueLink`
+уже имеют `const` и учитываются автоматически. Для этой программы преобразуются все пять семей; требуемые
 данные и таблицы формируются до запуска. Во всех трёх случаях ожидается:
 
 ```text
@@ -99,6 +104,7 @@ open union registry OK
 | `--backend=x86-64` / `--backend=llvm` | Выбор генератора кода | `target_compile_options` и, для обычной LLVM-сборки, `target_link_options` |
 | `--closed-program` | Полная LLVM-сборка с преобразованием подходящих реестров и таблиц | `ppchibicc_enable_closed_program(target ...)` |
 | `--closed-type=Value` | Потребовать замыкание исходно открытого типа; опция повторяется для каждого типа | `TYPES Value ValueMode` |
+| `--closed-type=-all` | Выбрать все обобщения, описанные в программе; правила проверки сохраняются | `TYPES -all` |
 | `--closed-family=value_code` | Потребовать статическую таблицу указанной семьи функций | `FAMILIES value_code` |
 | `--closed-report=PATH` | Путь JSON-отчёта; по умолчанию `OUTPUT.closed.json` | `REPORT PATH` |
 | `-O0`, `-O2` и другие уровни LLVM | Оптимизация IR; в закрытой сборке применяется к объединённой программе | `OPTIMIZATION 2` в модуле закрытой сборки |
@@ -119,7 +125,8 @@ open union registry OK
 
 В [examples/llvm/table-modes/CMakeLists.txt](../examples/llvm/table-modes/CMakeLists.txt)
 добавлен проект, собирающий уже существующие примеры. Его переменные
-`PPC_STATIC_TABLES`, `PPC_EXAMPLE`, `PPC_BACKEND` и `PPC_OPTIMIZATION` — опции
+`PPC_STATIC_TABLES`, `PPC_EXAMPLE`, `PPC_BACKEND`, `PPC_OPTIMIZATION` и
+`PPC_CLOSED_TYPES` — опции
 **этого CMakeLists**, а не встроенные переменные компилятора или корневого проекта.
 
 Обычная LLVM-сборка:
@@ -148,7 +155,12 @@ ctest --test-dir build/union-static-cmake --output-on-failure
 `-DPPC_STATIC_TABLES=OFF -DPPC_BACKEND=x86-64`; native backend игнорирует `-O`.
 Закрытый режим требует `PPC_BACKEND=llvm`.
 
-| `PPC_EXAMPLE` | Исходники | Исходно открытые типы, выбираемые в закрытом режиме |
+По умолчанию этот пример использует `PPC_CLOSED_TYPES=-all`, то есть
+`TYPES -all`. При необходимости задайте явный список через точку с запятой,
+например `-DPPC_CLOSED_TYPES="Value;ValueMode"`. Эта настройка относится
+только к закрытой сборке; список для остальных примеров приведён ниже.
+
+| `PPC_EXAMPLE` | Исходники | Явный список исходно открытых типов вместо `-all` |
 | --- | --- | --- |
 | `enum-case` | `test/ppc-open-static` | `OpenColor`, `OpenShape` |
 | `multimethod` | `test/ppc-open-multimethod` | `MultiColor`, `MultiShape` |
@@ -176,7 +188,7 @@ target_link_libraries(program PRIVATE parts)
 
 ppchibicc_enable_closed_program(parts)
 ppchibicc_enable_closed_program(program
-  TYPES Value ValueMode
+  TYPES -all
   OPTIMIZATION 2
   REPORT "program.audit.json")
 ```
@@ -188,8 +200,8 @@ ppchibicc_enable_closed_program(program
 Все участвующие OBJECT-библиотеки тоже получают вызов функции без `TYPES`,
 `FAMILIES`, `REPORT` и `OPTIMIZATION`. Эти параметры задаются только конечному
 исполняемому target. Если все нужные типы уже имеют `const`, `TYPES` можно
-опустить. Для исходно открытых типов перечислите структурные метки вашей
-программы. Все типы полиморфных аргументов мультиметода должны быть закрыты.
+опустить. Для исходно открытых типов используйте `TYPES -all` либо перечислите
+структурные метки вашей программы. Все типы полиморфных аргументов мультиметода должны быть закрыты.
 
 `--closed-type`, `--closed-family` и `--closed-report` относятся к финальному
 шагу. Не помещайте их в `CMAKE_C_FLAGS`: иначе они попадут в команды `-c`.
@@ -205,6 +217,8 @@ python3 -m json.tool build/union-static-cmake/program.closed.json
 ```
 
 Поля `selected_families` и `closed_types` показывают выбранные семьи и типы.
+`closed_type_selectors` хранит исходный выбор, например `["-all"]`, а
+`closed_types` при общем параметре содержит развёрнутый список имён.
 `optimization_applied` относится к преобразованию таблиц,
 `state_optimization_applied` — к служебным данным. В `audit` перечислены
 удалённые функции и причины сохранения runtime-поддержки. Само наличие флага

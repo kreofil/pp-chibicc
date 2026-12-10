@@ -464,6 +464,74 @@ int required_pair<struct RequiredLeft *left, struct RequiredRight *right>(void) 
         self.assertEqual('old executable', exe.read_text())
         self.assertEqual('old report', report.read_text())
 
+    def test_all_types_from_sources_objects_and_cmake(self):
+        folder = self.root/'test/ppc-open-union'
+        sources = [folder/(unit+'.c') for unit in ('main', 'first', 'second')]
+        objects = []
+        for source in sources:
+            obj = self.out/('all-'+source.stem+'.o')
+            run(options.compiler, '--closed-program', '-c', source, '-o', obj)
+            objects.append(obj)
+        for level, inputs in (('0', sources), ('2', objects)):
+            exe = self.out/('all-types-O'+level+'.exe')
+            run(options.compiler, '--closed-program', '--closed-type=-all', '-O'+level, *inputs, '-o', exe)
+            self.assertEqual('open union registry OK\n', run(exe).stdout)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(['Value', 'ValueLink', 'ValueMode', 'ValueView'], report['closed_types'])
+            self.assertEqual(['-all'], report['closed_type_selectors'])
+        build = self.out/'all types cmake build'
+        run(options.cmake, '-S', self.root/'examples/llvm/table-modes', '-B', build,
+            '-DCMAKE_C_COMPILER='+str(options.compiler), '-DPPC_EXAMPLE=union', '-DPPC_STATIC_TABLES=ON',
+            '-DPPC_CLOSED_TYPES=-all')
+        run(options.cmake, '--build', build)
+        self.assertEqual('open union registry OK\n', run(build/'program').stdout)
+        report = json.loads((build/'program.closed.json').read_text())
+        self.assertEqual(['-all'], report['closed_type_selectors'])
+        self.assertEqual(4, len(report['closed_types']))
+        run(options.cmake, '-S', self.root/'examples/llvm/table-modes', '-B', build,
+            '-DPPC_CLOSED_TYPES=Value;ValueMode')
+        run(options.cmake, '--build', build)
+        self.assertEqual('open union registry OK\n', run(build/'program').stdout)
+        report = json.loads((build/'program.closed.json').read_text())
+        self.assertEqual(['Value', 'ValueMode'], report['closed_types'])
+
+    def test_all_types_keeps_literal_all_and_accepts_plain_c(self):
+        source = self.source('literal-all', '''
+typedef struct all {} enum { one } all;
+typedef struct Other {} case { void one; } Other;
+int pick_all<all *value>(void) { return 1; }
+int pick_other<Other *value>(void) { return 2; }
+int main(void) { all.one a; Other.one b; return pick_all<&a>() != 1 || pick_other<&b>() != 2; }
+''')
+        for value, expected in (('all', ['all']), ('-all', ['Other', 'all'])):
+            exe = self.out/('literal-'+value+'.exe')
+            run(options.compiler, '--closed-program', '--closed-type='+value, source, '-o', exe)
+            run(exe)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(expected, report['closed_types'])
+        plain = self.source('all-plain', 'int main(void){return 0;}\n')
+        exe = self.out/'all-plain.exe'
+        run(options.compiler, '--closed-program', '--closed-type=-all', plain, '-o', exe)
+        run(exe)
+        self.assertEqual([], json.loads(Path(str(exe)+'.closed.json').read_text())['closed_types'])
+
+    def test_all_types_errors_preserve_outputs(self):
+        folder = self.root/'test/ppc-open-union'
+        missing = self.source('all-missing-handler', (folder/'second.c').read_text().replace(
+            'int value_code<Value.real *value>(void) { return value->label+(int)(value->real*10); }', ''))
+        exe = self.out/'all-failed.exe'
+        report = Path(str(exe)+'.closed.json')
+        exe.write_text('old executable')
+        report.write_text('old report')
+        error = run(options.compiler, '--closed-program', '--closed-type=-all', '-I'+str(folder),
+            folder/'main.c', folder/'first.c', missing, '-o', exe, failure=True)
+        self.assertIn("missing required PPC handlers for 'value_code': 1 of 6", error.stderr)
+        error = run(options.compiler, '--closed-program', '--closed-type=-all', '--closed-type=Unknown',
+            folder/'main.c', folder/'first.c', folder/'second.c', '-o', exe, failure=True)
+        self.assertIn('cannot close type Unknown', error.stderr)
+        self.assertEqual('old executable', exe.read_text())
+        self.assertEqual('old report', report.read_text())
+
     def test_bool_keywords(self):
         for name, expected in (('bool-keywords', 'bool keywords OK\n'),
                                ('ppc-bool', 'PPC bool OK\n')):
