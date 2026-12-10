@@ -11,6 +11,9 @@ The documentation describes the syntax and semantics of the C language extension
 
 The current version of the compiler is being developed for the Linux operating system.
 
+The [PPC build-mode guide](docs/ppc-build-modes-ru.md) (in Russian) explains
+dynamic versus static tables, compiler flags and a switchable CMake example.
+
 [LLVM self-hosting](docs/llvm-selfhost-ru.md) is available in a separate CMake
 build with `-DPPCHIBICC_STAGE2_BACKEND=llvm`. The `test-llvm-selfhost` target
 compares stage2/stage3 IR and objects and tests the LLVM-built compiler.
