@@ -306,29 +306,27 @@ def members(kind, values):
             continue
         is_default = declaration[0] == 'default'
         rest = declaration[1:] if is_default else declaration
-        base, i = [], 0
-        while i < len(rest) and rest[i] in PRIMITIVES | QUALIFIERS:
+        base, references, i = [], [], 0
+        while i < len(rest) and rest[i] in QUALIFIERS:
             base.append(rest[i])
             i += 1
-        if not base:
-            # Preserve observations about named/inline payloads, without claiming
-            # type compatibility or insertion-order safety for an emitter.
-            if rest and rest[0] in {'struct', 'union', 'enum'}:
-                base.append(rest[0])
-                i = 1
-                if i < len(rest) and identifier(rest[i]):
-                    base.append(rest[i])
-                    i += 1
-                if i < len(rest) and rest[i] == '{':
-                    nesting, start = 1, i
-                    i += 1
-                    while i < len(rest) and nesting:
-                        nesting += (rest[i] == '{')-(rest[i] == '}')
-                        i += 1
-                    base += rest[start:i]
-            elif rest and identifier(rest[0]):
-                base, i = [rest[0]], 1
-            issues.append('payload/common-field type needs semantic dependency analysis: '+' '.join(rest))
+        if i < len(rest) and rest[i] in PRIMITIVES:
+            while i < len(rest) and rest[i] in PRIMITIVES | QUALIFIERS:
+                base.append(rest[i])
+                i += 1
+        elif i+1 < len(rest) and rest[i] in {'struct', 'union', 'enum'} and identifier(rest[i+1]):
+            references.append(' '.join(rest[i:i+2]))
+            base += rest[i:i+2]
+            i += 2
+        elif i < len(rest) and identifier(rest[i]):
+            references.append('typedef '+rest[i])
+            base.append(rest[i])
+            i += 1
+        else:
+            issues.append('unsupported payload/common-field type: '+' '.join(rest))
+        while i < len(rest) and rest[i] in QUALIFIERS:
+            base.append(rest[i])
+            i += 1
         if not base or i == len(rest):
             issues.append('unsupported case declaration: '+' '.join(declaration))
             continue
@@ -344,10 +342,168 @@ def members(kind, values):
             if j+1 != len(declarator):
                 issues.append('array/function/attributed declarator needs semantic analysis: '+name)
             result.append(dict(name=name, type=typename, default=is_default,
-                               spelling=base+declarator))
+                               spelling=base+declarator, references=references))
         if is_default and len(split_groups(rest[i:], ',')) != 1:
             issues.append('default must describe one zero alternative')
     return result, issues
+
+
+class CTypeIndex:
+    """Conservative, file-scope C type graph; declarations are never relocated."""
+    def __init__(self, tokens, ppc):
+        self.nodes, self.cache = {}, {}
+        values = [t.value for t in tokens]
+        matching = pairs(tokens)
+        skipped = {d.tokens[0].start: d for d in ppc if d.scope == 'global'}
+        i = 0
+        while i < len(tokens):
+            declaration = skipped.get(tokens[i].start)
+            if declaration is not None:
+                if not declaration.extension:
+                    issue = ['dependencies on PPC types require a later closure stage']
+                    self.add('struct '+declaration.tag, 'ppc', declaration.tokens, [], issue)
+                    for alias in declaration.aliases:
+                        self.add('typedef '+alias, 'ppc', declaration.tokens, [], issue)
+                end = declaration.tokens[-1].end
+                while i < len(tokens) and tokens[i].start < end:
+                    i += 1
+                continue
+            start = i
+            while i < len(tokens):
+                if values[i] == ';':
+                    i += 1
+                    break
+                if i in matching:
+                    # A function body ends a file-scope item without a semicolon.
+                    function = values[i] == '{' and i > start and values[i-1] == ')' and '=' not in values[start:i]
+                    i = matching[i]+1
+                    if function:
+                        break
+                else:
+                    i += 1
+            self.index(tokens[start:i])
+
+    def add(self, name, kind, tokens, references, issues):
+        self.nodes.setdefault(name, []).append(dict(name=name, kind=kind,
+            start=tokens[0].start, end=tokens[-1].end, line=tokens[0].line,
+            tokens=[t.value for t in tokens], requires=sorted(set(references)), issues=issues))
+
+    def index(self, tokens):
+        if not tokens:
+            return
+        values = [t.value for t in tokens]
+        typedef = values[0] == 'typedef'
+        head = 1 if typedef else 0
+        # Only standalone named records and one-name typedefs are supported.
+        if values[head:head+1] in (['struct'], ['union'], ['enum']):
+            kind, body = values[head], head+1
+            tag = values[body] if body < len(values) and identifier(values[body]) else None
+            if tag:
+                body += 1
+            if values[body:body+1] == ['{']:
+                end = pairs(tokens).get(body)
+                if end is None:
+                    return
+                fields, issues = members('case', values[body+1:end])
+                references = [ref for field in fields for ref in field['references']]
+                if any(field['default'] for field in fields) or kind == 'enum':
+                    issues.append('ordinary enum/default fields need semantic analysis')
+                tail = values[end+1:]
+                alias = tail[0] if typedef and len(tail) == 2 and tail[1] == ';' and identifier(tail[0]) else None
+                if (typedef and alias is None) or (not typedef and tail != [';']):
+                    issues.append('C record is coupled to unsupported declarators or attributes')
+                if tag:
+                    self.add(kind+' '+tag, 'record', tokens[head:end+1], references, issues)
+                    if alias:
+                        self.add('typedef '+alias, 'typedef', tokens, [kind+' '+tag], [])
+                elif alias:
+                    self.add('typedef '+alias, 'record', tokens, references, issues)
+                return
+        if typedef and values[-1] == ';':
+            fields, issues = members('case', values[1:])
+            if len(fields) != 1:
+                issues.append('multiple typedef declarators need semantic analysis')
+            for field in fields:
+                self.add('typedef '+field['name'], 'typedef', tokens, field['references'], issues)
+        elif values[-1] == ';':
+            # An unsupported prefix such as _Alignas must not be dropped when
+            # a referenced record is indexed. Bare forward declarations simply
+            # leave resolution to a subsequent complete definition.
+            for i in range(len(values)-2):
+                if values[i] in {'struct', 'union', 'enum'} and identifier(values[i+1]) and values[i+2] == '{':
+                    self.add(' '.join(values[i:i+2]), 'record', tokens, [],
+                             ['C record prefix/attributes need semantic analysis'])
+
+    def resolve(self, name, site):
+        # An iterative postorder traversal also handles long typedef chains
+        # without depending on Python's recursion limit.
+        pending, active, path, selected = [(name, False)], set(), [], {}
+        while pending:
+            current, finish = pending.pop()
+            key = (current, site)
+            if key in self.cache:
+                continue
+            if finish:
+                node = selected[current]
+                children = [self.cache[(ref, site)] for ref in node['requires']]
+                signature = digest(json.dumps([node['tokens'], [(ref['name'], ref['sha256']) for ref in children]],
+                                              ensure_ascii=False, separators=(',', ':')).encode())
+                self.cache[key] = dict(node, sha256=signature, children=children)
+                active.remove(current)
+                path.pop()
+                continue
+            if current in active:
+                raise AnalysisError('cyclic C type dependency: '+' -> '.join(path+[current]))
+            visible = [node for node in self.nodes.get(current, []) if node['end'] <= site]
+            if not visible:
+                raise AnalysisError('C type is not complete/visible at this site: '+current)
+            node = visible[-1]
+            if node['issues']:
+                raise AnalysisError(current+': '+'; '.join(node['issues']))
+            if node['kind'] == 'record' and len(visible) != 1:
+                raise AnalysisError('repeated C record definitions need semantic analysis: '+current)
+            selected[current] = node
+            active.add(current)
+            path.append(current)
+            pending.append((current, True))
+            pending.extend((ref, False) for ref in reversed(node['requires']))
+        return self.cache[(name, site)]
+
+
+def type_dependencies(ordered, parsed_members, indexes):
+    """Check original bindings and every planned inclusion site, across units."""
+    roots = sorted({ref for _, _, fields in parsed_members for field in fields for ref in field.get('references', [])})
+    result, reasons, fingerprints, visited = {}, [], {}, set()
+
+    def record(node, unit):
+        pending = [node]
+        while pending:
+            node = pending.pop()
+            name = node['name']
+            key = (unit, name, node['start'], node['sha256'])
+            if key in visited:
+                continue
+            visited.add(key)
+            if name in fingerprints and fingerprints[name] != node['sha256']:
+                reasons.append('C type dependency differs between views: '+name)
+            fingerprints.setdefault(name, node['sha256'])
+            entry = result.setdefault(name, dict(name=name, kind=node['kind'], requires=node['requires'],
+                tokens=node['tokens'], sha256=node['sha256'], views=[]))
+            view = dict(unit=unit, preprocessed_line=node['line'], preprocessed_start=node['start'], sha256=node['sha256'])
+            if view not in entry['views']:
+                entry['views'].append(view)
+            pending.extend(reversed(node['children']))
+
+    sites = [(unit, declaration, sorted({ref for field in fields for ref in field.get('references', [])}), 'original')
+             for unit, declaration, fields in parsed_members]
+    sites += [(unit, declaration, roots, 'closure definition') for unit, declaration in ordered if not declaration.extension]
+    for unit, declaration, references, role in sites:
+        for ref in references:
+            try:
+                record(indexes[unit].resolve(ref, declaration.tokens[0].start), unit)
+            except AnalysisError as error:
+                reasons.append(role+' in unit '+unit+': '+str(error))
+    return dict(policy='visible-before-every-definition', roots=roots, nodes=list(result.values())), list(dict.fromkeys(reasons))
 
 
 @dataclass
@@ -486,7 +642,7 @@ def standard_header(path, compiler):
 
 
 def observe(compiler, units, output):
-    all_files, observations, artifacts = {}, [], {}
+    all_files, observations, artifacts, type_indexes = {}, [], {}, {}
     for unit in units:
         dependency_text = invoke(compiler, unit, '-M')
         paths = dependencies(dependency_text, unit['directory'])
@@ -509,6 +665,7 @@ def observe(compiler, units, output):
         raw = origin_index(project_files)
         tokens = tokenize(text)
         declarations, aliases = scan(tokens)
+        type_indexes[unit['id']] = CTypeIndex(tokens, declarations)
         for declaration in declarations:
             matches = raw.get(tuple(x.value for x in declaration.tokens), [])
             # Repeated header observations are coalesced by physical span. Macro
@@ -529,10 +686,10 @@ def observe(compiler, units, output):
     for path, record in all_files.items():
         if digest(path.read_bytes()) != record['sha256']:
             raise AnalysisError('input changed before analysis completed: '+str(path))
-    return all_files, observations, artifacts
+    return all_files, observations, artifacts, type_indexes
 
 
-def analyze(observations):
+def analyze(observations, type_indexes):
     groups, diagnostics, extensions = {}, [], []
     for unit, declaration, aliases in observations:
         if declaration.extension:
@@ -570,7 +727,7 @@ def analyze(observations):
     result = []
     for group in groups.values():
         defs, exts = group.pop('definitions'), group.pop('extensions')
-        reasons, errors, locations = [], [], []
+        reasons, errors, locations, parsed_members = [], [], [], []
         if group['kind'] not in ('enum', 'case'):
             reasons.append('this stage supports enum and case only')
         if len({d.kind for _, d in defs}) != 1:
@@ -596,9 +753,11 @@ def analyze(observations):
                 zero_views.append(zero_items[0]['name'] if zero_items else None)
             if len(zero_items) > 1 or (zero_items and parsed[0] is not zero_items[0]):
                 errors.append('default must be the single first zero alternative')
+            common = []
             if declaration.common and group['kind'] in ('enum', 'case'):
-                _, issues = members('case', declaration.common)
+                common, issues = members('case', declaration.common)
                 reasons.extend(issues)
+            parsed_members.append((unit, declaration, common+parsed))
             names = []
             for item in parsed:
                 name = item['name']
@@ -642,6 +801,8 @@ def analyze(observations):
             errors.append('zero specialization descriptions disagree')
         if default and default['name'] in alternatives:
             errors.append('zero name also occurs as a nonzero specialization')
+        dependencies, issues = type_dependencies(ordered, parsed_members, type_indexes)
+        reasons.extend(issues)
         if errors:
             diagnostics.extend(dict(severity='error', code='inconsistent-generalization', name=group['name'],
                                     message=message) for message in dict.fromkeys(errors))
@@ -654,7 +815,7 @@ def analyze(observations):
                      proposed_indices=([dict(name=default['name'] if default else 'void', index=0,
                                             type=default['type'] if default else 'void')]+
                          [dict(name=name, index=i+1, type=alternatives[name]['type']) for i, name in enumerate(order)]) if complete else None,
-                     dependencies_need_review=bool(reasons))
+                     dependencies_need_review=bool(reasons), type_dependencies=dependencies)
         result.append(group)
     return result, diagnostics
 
@@ -1029,8 +1190,8 @@ def main():
     args = parser.parse_args()
     try:
         compiler, target, output, units = inputs(args)
-        files, observations, artifacts = observe(compiler, units, output)
-        generalizations, diagnostics = analyze(observations)
+        files, observations, artifacts, type_indexes = observe(compiler, units, output)
+        generalizations, diagnostics = analyze(observations, type_indexes)
         preparation = prepare(compiler, target, output, units, files, generalizations, diagnostics, artifacts) if args.prepare else None
         source_map = dict(schema=MAP_SCHEMA, stage='analysis', target=target, units=units,
                           files=list(files.values()), source_root_rewritten=False)

@@ -100,6 +100,128 @@ int from_extra(void) {
         run(options.compiler, *extra, *objects, '-o', exe, env=env)
         return exe
 
+    def prepare_named_fixture(self):
+        example = options.source_dir/'examples/source-close/named-types'
+        paths = {name: self.source('named/'+name, (example/name).read_text())
+                 for name in ('main.ppc', 'extra.ppc', 'types.pph')}
+        return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
+
+    def test_prepare_named_record_typedef_graph_and_common_fields(self):
+        files, header = self.prepare_named_fixture()
+        before = {path: path.read_bytes() for path in [*files, header]}
+        original = self.root/'named-original'
+        run(options.compiler, *files, '-o', original)
+        self.analyze(*files, extra=['--prepare'])
+        group = self.report()['generalizations'][0]
+        self.assertEqual('candidate', group['status'])
+        graph = group['type_dependencies']
+        self.assertEqual(['typedef CNumber', 'typedef Coordinate', 'typedef Label', 'typedef Pair', 'typedef PairPtr'], graph['roots'])
+        nodes = {node['name']: node for node in graph['nodes']}
+        self.assertEqual(['struct Pair'], nodes['typedef Pair']['requires'])
+        self.assertEqual(['typedef Coordinate'], nodes['struct Pair']['requires'])
+        self.assertIn('typedef Real', nodes)
+        self.assertTrue(all(len(node['views']) == 2 for node in nodes.values()))
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        self.assertEqual(run(original).stdout, run(self.compile_prepared('named-native')).stdout)
+        # C definitions remain at their original sites; only Figure is moved.
+        copied = next(row['prepared_file'] for row in self.report()['preparation']['files'] if row['original'] == str(header))
+        self.assertIn('typedef struct Point { Real x, y; } Point;', (self.output/copied).read_text())
+        (self.root/'named').rename(self.root/'named-hidden')
+        self.assertEqual('named types OK\n', run(self.compile_prepared('named-isolated')).stdout)
+
+    def test_named_dependency_mismatch_is_transitive(self):
+        self.source('views.pph', '''#ifdef WIDE
+typedef long Scalar;
+#else
+typedef int Scalar;
+#endif
+typedef struct Payload { Scalar value; } Payload;
+typedef struct Value {} case { Payload data; } Value;
+''')
+        self.source('left.ppc', '#include "views.pph"\n')
+        self.source('right.ppc', '#include "views.pph"\n')
+        project = self.source('views.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+            dict(file='left.ppc', arguments=[]), dict(file='right.ppc', arguments=['-DWIDE'])])))
+        self.analyze(extra=['--project', project])
+        group = self.report()['generalizations'][0]
+        self.assertEqual('blocked', group['status'])
+        self.assertIn('differs between views: typedef Scalar', str(group['reasons']))
+        node = next(n for n in group['type_dependencies']['nodes'] if n['name'] == 'typedef Scalar')
+        self.assertEqual(2, len({view['sha256'] for view in node['views']}))
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        self.analyze(extra=['--project', project, '--prepare'], expected=2)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
+    def test_extension_dependency_must_be_visible_before_each_definition(self):
+        self.source('early.pph', 'typedef struct Value {} case { int number; } Value;\n')
+        main = self.source('early.ppc', '#include "early.pph"\nint main(void){return 0;}\n')
+        extra = self.source('late.ppc', '#include "early.pph"\nstruct Late { int data; };\nValue + { struct Late extra; };\n')
+        run(options.compiler, main, extra, '-o', self.root/'original-late')
+        self.analyze(main, extra)
+        group = self.report()['generalizations'][0]
+        self.assertEqual('blocked', group['status'])
+        self.assertIn('closure definition', str(group['reasons']))
+        self.assertIn('struct Late', str(group['reasons']))
+        self.analyze(main, extra, extra=['--prepare'], expected=2)
+
+    def test_named_type_forward_alias_and_qualified_pointers(self):
+        source = self.source('aliases.ppc', '''typedef struct Point Point;
+struct Point { int x; };
+typedef const Point *Pointer;
+struct Value { Pointer common; } case { const struct Point *pointer; };
+int main(void){ struct Point p = {3}; struct Value.pointer v; v.pointer = &p; return v.pointer->x != 3; }
+''')
+        self.analyze(source, extra=['--prepare'])
+        run(self.compile_prepared())
+        self.assertIn('struct Point', str(self.report()['generalizations'][0]['type_dependencies']))
+
+    def test_named_type_graph_rejects_unsupported_bindings(self):
+        for prefix, payload, reason in [
+            ('struct Missing;', 'struct Missing *', 'not complete/visible'),
+            ('struct Loop { struct Loop *next; };', 'struct Loop', 'cyclic C type dependency'),
+            ('struct Array { int x[3]; };', 'struct Array', 'declarator needs semantic analysis'),
+            ('struct Bits { unsigned x:3; };', 'struct Bits', 'declarator needs semantic analysis'),
+            ('struct Callback { int (*f)(void); };', 'struct Callback', 'unsupported case declarator'),
+            ('struct Payload { int x; } __attribute__((packed));', 'struct Payload', 'attributes'),
+            ('_Alignas(32) struct Payload { int x; };', 'struct Payload', 'prefix/attributes'),
+            ('enum Tag { first, second };', 'enum Tag', 'ordinary enum'),
+            ('void f(void) { typedef int Local; }', 'Local', 'not complete/visible'),
+            ('typedef struct Other {} enum { one } Other;', 'Other', 'dependencies on PPC types'),
+        ]:
+            with self.subTest(prefix=prefix):
+                source = self.source('unsupported-named.ppc', prefix+'\nstruct Value {} case { '+payload+' data; };\n')
+                self.analyze(source)
+                group = next(g for g in self.report()['generalizations'] if g['name'] == 'Value')
+                self.assertEqual('blocked', group['status'])
+                self.assertIn(reason, str(group['reasons']))
+                self.analyze(source, extra=['--prepare'], expected=2)
+
+    def test_named_zero_payload_and_enum_common_fields(self):
+        source = self.source('named-zero.ppc', '''typedef struct Payload { int value; } Payload;
+struct Choice { Payload header; } enum { one };
+struct Data {} case { default Payload origin; Payload item; };
+int main(void) {
+  struct Choice.one choice;
+  struct Data.origin zero;
+  choice.header.value = 7;
+  zero.origin.value = 9;
+  return choice.header.value != 7 || zero.origin.value != 9 || get_subtype_index(struct Data.origin) != 0;
+}
+''')
+        self.analyze(source, extra=['--prepare'])
+        run(self.compile_prepared())
+        self.assertTrue(all(g['type_dependencies']['roots'] == ['typedef Payload'] for g in self.report()['generalizations']))
+
+    def test_long_acyclic_typedef_chain(self):
+        count = 1100
+        aliases = ['typedef int T0;']+['typedef T'+str(i-1)+' T'+str(i)+';' for i in range(1, count)]
+        source = self.source('long-aliases.ppc', '\n'.join(aliases)+
+            '\nstruct Value {} case { T'+str(count-1)+' number; };\nint main(void){return 0;}\n')
+        self.analyze(source, extra=['--prepare'])
+        self.assertEqual(count, len(self.report()['generalizations'][0]['type_dependencies']['nodes']))
+        run(self.compile_prepared())
+
     def test_prepare_multifile_case_enum_and_preserve_originals(self):
         files, header = self.prepare_fixture()
         before = {path: path.read_bytes() for path in [*files, header]}
@@ -251,7 +373,7 @@ int main(void) {
         report = json.loads((other/'report.json').read_text())
         self.assertEqual(2, report['summary']['already-closed'])
 
-    def test_prepare_static_tables_with_existing_llvm_pass(self):
+    def llvm_environment(self):
         env = dict(os.environ)
         paths = {}
         for key, command in [('AS', 'llvm-as'), ('OPT', 'opt'), ('LINK', 'llvm-link'), ('LLC', 'llc')]:
@@ -263,6 +385,24 @@ int main(void) {
         if any(m is None for m in majors) or len({m[1] for m in majors}) != 1 or int(majors[0][1]) < 19:
             self.skipTest('matching LLVM 19+ tools are required')
         env.update({'PPCHIBICC_LLVM_'+key: path for key, path in paths.items()})
+        return env
+
+    def test_prepare_named_types_with_llvm_and_static_tables(self):
+        env = self.llvm_environment()
+        files, _ = self.prepare_named_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        for mode, flags in [('O0', ['--backend=llvm', '-O0']), ('O2', ['--backend=llvm', '-O2']),
+                            ('closed', ['--closed-program', '-O2'])]:
+            with self.subTest(mode=mode):
+                exe = self.compile_prepared('named-'+mode, flags, env)
+                self.assertEqual('named types OK\n', run(exe).stdout)
+                if mode == 'closed':
+                    report = json.loads(Path(str(exe)+'.closed.json').read_text())
+                    self.assertEqual(['measure'], report['selected_families'])
+                    self.assertTrue(report['optimization_applied'])
+
+    def test_prepare_static_tables_with_existing_llvm_pass(self):
+        env = self.llvm_environment()
         files, _ = self.prepare_fixture()
         self.analyze(*files, extra=['--prepare'])
         exe = self.compile_prepared('llvm-static', ['--closed-program', '-O2'], env)
@@ -453,7 +593,8 @@ void function(void) { struct Local {} enum { one }; }
         self.analyze(source)
         groups = self.report()['generalizations']
         self.assertEqual({'Named', 'Array', 'Sized', 'OpenUnion', 'Local'}, {g['name'] for g in groups})
-        self.assertTrue(all(g['status'] == 'blocked' for g in groups))
+        self.assertEqual('candidate', next(g for g in groups if g['name'] == 'Named')['status'])
+        self.assertTrue(all(g['status'] == 'blocked' for g in groups if g['name'] != 'Named'))
         self.assertIsNone(next(g for g in groups if g['name'] == 'OpenUnion')['proposed_indices'])
 
     def test_attributed_definition_is_never_silently_omitted(self):

@@ -11,7 +11,7 @@ origins, candidate/closed/blocked states and proposed coordinates. Macro/ambiguo
 origins and unsupported C type dependencies remain blocked. Reports, per-unit .i
 snapshots and a source map are emitted atomically; input sources/build files
 are not rewritten. Optional --prepare generates a flat, separate project for
-supported scalar enum/case declarations: guarded const headers at the original
+supported enum/case declarations: guarded const headers at the original
 definition sites, preserved typedefs, commented moved definitions/extensions,
 per-unit copied dependencies/flags, a reusable JSON manifest and CMake/Make
 builds. Whole preprocessed token comparison and per-unit native compilation
@@ -19,8 +19,21 @@ validate the transformation before publication. Unresolved/opaque views, complex
 types, custom line directives, inline assembly and file/time-sensitive macros
 remain rejected. The existing --closed-program pass can build static handler
 tables from prepared sources; the separate static-state branch is not reused.
-35 integration tests cover analysis, preparation, separate native/LLVM linking,
+43 integration tests cover analysis, preparation, separate native/LLVM linking,
 build systems and input preservation. PPC registration ABI is unchanged.
+
+Source closure now supports ordinary C records and one-name typedef chains in
+common fields and case payloads, including qualified/pointer aliases and named
+or typedef-anonymous structs/unions with simple fields. A per-unit C type graph
+checks original bindings and availability before every closed-definition site;
+transitive preprocessed fingerprints must agree across modules. Dependencies
+and per-view hashes/coordinates are included in reports. C definitions are
+not relocated. Late/unavailable types, differing dependencies, cycles (including
+recursive pointers), incomplete/PPC dependencies, ordinary enums and complex
+field/declarator/attribute forms remain blocked. A named-types multi-file example
+and native/LLVM O0/O2/closed tests exercise nested records, aliases, common/zero
+payloads, input preservation and unavailable/conflicting dependencies. Compiler
+sources and the PPC ABI are unchanged by this type-graph addition.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies

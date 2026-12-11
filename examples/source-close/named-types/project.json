@@ -1,0 +1,10 @@
+{
+  "schema": "ppchibicc.source-project.v1",
+  "compiler": "ppchibicc",
+  "target": "source-close-named-example",
+  "output": "../../../build/source-close-named-example",
+  "units": [
+    {"directory": ".", "file": "main.ppc", "arguments": []},
+    {"directory": ".", "file": "extra.ppc", "arguments": []}
+  ]
+}
