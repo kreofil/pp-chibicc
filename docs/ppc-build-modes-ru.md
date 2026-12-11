@@ -108,6 +108,7 @@ open union registry OK
 | `--closed-type=-all` | Выбрать все обобщения, описанные в программе; правила проверки сохраняются | `TYPES -all` |
 | `--closed-family=value_code` | Потребовать статическую таблицу указанной семьи функций | `FAMILIES value_code` |
 | `--closed-report=PATH` | Путь JSON-отчёта; по умолчанию `OUTPUT.closed.json` | `REPORT PATH` |
+| `--closed-archive=PATH` | Включить все промежуточные модули библиотеки 4П перед формированием таблиц | `ppchibicc_enable_closed_program` для `STATIC`-библиотеки, в том числе `IMPORTED` |
 | `--closed-c-function=NAME` / `--closed-c-data=NAME` | Заявить внешние функции/данные обычной библиотеки C без регистраций 4П | `C_FUNCTIONS ...` / `C_DATA ...` |
 | `-O0`, `-O2` и другие уровни LLVM | Оптимизация IR; в закрытой сборке применяется к объединённой программе | `OPTIMIZATION 2` в модуле закрытой сборки |
 | `--ppc-dispatch=auto\|runtime\|table\|switch` | Представление вызовов и локальная оптимизация закрытых семей | `target_compile_options` |
@@ -199,14 +200,20 @@ ppchibicc_enable_closed_program(program
 `-DCMAKE_C_COMPILER=/path/to/ppchibicc`. Для установленного компилятора модуль
 лежит в `PREFIX/share/ppchibicc/PpchibiccClosedProgram.cmake`.
 
-OBJECT-библиотеки с модулями 4П тоже получают вызов функции без `TYPES`,
+OBJECT- и STATIC-библиотеки с модулями 4П тоже получают вызов функции без `TYPES`,
 `FAMILIES`, `C_FUNCTIONS`, `C_DATA`, `REPORT` и `OPTIMIZATION`. Эти параметры задаются только конечному
 исполняемому target. Если все нужные типы уже имеют `const`, `TYPES` можно
 опустить. Для исходно открытых типов используйте `TYPES -all` либо перечислите
 структурные метки вашей программы. Все типы полиморфных аргументов мультиметода должны быть закрыты.
 
-`--closed-type`, `--closed-family`, `--closed-c-function`, `--closed-c-data`
-и `--closed-report` относятся к финальному
+Для `STATIC` функция собирает архив IR-объектов и автоматически передаёт
+`--closed-archive` потребителям. Все его модули включаются в анализ, включая
+модули только с регистрациями. Поддержаны импорт готового архива и транзитивные
+зависимости. Команды `ar`, пример `IMPORTED` и описание формата приведены в
+[разделе об архивах 4П](llvm-closed-compiler-ru.md#архивы-модулей-4п).
+
+`--closed-type`, `--closed-family`, `--closed-c-function`, `--closed-c-data`,
+`--closed-archive` и `--closed-report` относятся к финальному
 шагу. Не помещайте их в `CMAKE_C_FLAGS`: иначе они попадут в команды `-c`.
 Модуль сам расставляет ключи по стадиям. Обычная сборка своего проекта
 использует стандартные target с нужными `--backend` и `-O`, без вызова

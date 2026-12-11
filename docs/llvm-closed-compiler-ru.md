@@ -366,6 +366,96 @@ IR-объект нельзя передавать системному линк�
 при окончательной сборке нескольких модулей отклоняется. Препроцессорные
 `-E`/`-M` работают без внешних инструментов.
 
+## Архивы модулей 4П
+
+Раздельно скомпилированные IR-модули можно собрать стандартным `ar` в библиотеку:
+
+```sh
+mkdir -p build/closed-archive
+bin/ppchibicc --closed-program -c examples/llvm/closed-registry/special.c \
+  -o build/closed-archive/special.o
+bin/ppchibicc --closed-program -c examples/llvm/closed-registry/default.c \
+  -o build/closed-archive/default.o
+ar rcs build/closed-archive/libhandlers.a \
+  build/closed-archive/special.o build/closed-archive/default.o
+bin/ppchibicc --closed-program -O2 \
+  --closed-archive=build/closed-archive/libhandlers.a \
+  examples/llvm/closed-registry/main.c -o build/closed-archive/program
+build/closed-archive/program
+```
+
+Ожидается `closed registry OK`. Ключ `--closed-archive=PATH` повторяется для
+каждой библиотеки; его можно сочетать с `--closed-type=-all` или списком типов.
+Из каждого архива включаются **все модули**, даже если на их обычные символы
+нет ссылок: модуль может понадобиться только для регистрации специализаций
+или обработчиков. Обработчик по умолчанию также участвует в общем анализе;
+недостающие обязательные обработчики обнаруживаются при сборке.
+
+Это архив промежуточного кода, а не машинная библиотека. Для IR-архива нужен
+именно `--closed-archive`, а не обычный поиск `-lhandlers`. Поддерживаются
+регулярные архивы GNU/BSD с помеченными IR-объектами либо исходными `.ll`
+ppchibicc до оптимизации/объединения. Машинные объекты C держите в отдельной
+библиотеке и подключайте по правилам [внешнего C-интерфейса](#обычные-объекты-и-библиотеки-c).
+Смешанные IR/машинные архивы и thin-архивы (`ar ...T`) не поддержаны.
+
+Ключ относится к окончательной сборке, включая получение объединённых `.ll`
+и `.s`; на стадии `-c`, `-E` или `-M` он отклоняется. Если архив содержит и
+`main`, допускается команда только с `--closed-archive=PATH`, без отдельных
+исходников. Повторные ссылки на один архив, в том числе через символьные ссылки,
+обрабатываются один раз. Повтор одной единицы трансляции в разных входах — ошибка.
+Сначала объединяются отдельные модули, затем архивы в порядке их задания и
+члены каждого архива в порядке хранения. Исходно открытые признаки получают
+окончательные номера в общем анализе; эти номера отражаются в отчёте.
+
+JSON `closed_archives` содержит путь, SHA-256, `member_count` и
+`selection: "all-members"`. В `inputs` для архивного модуля `path` указывает
+на архив, `member` — исходное имя члена, `member_index` — его номер с нуля
+без служебных таблиц архива, `source` — исходную единицу трансляции, `sha256` —
+хеш самого модуля. Одинаковые имена членов допускаются. Имена членов не
+используются как пути извлечения: утилита создаёт собственные временные файлы.
+
+### STATIC-библиотеки CMake
+
+```cmake
+include("/path/to/pp-chibicc/cmake/PpchibiccClosedProgram.cmake")
+add_library(handlers STATIC special.c default.c)
+ppchibicc_enable_closed_program(handlers)
+add_executable(program main.c)
+target_link_libraries(program PRIVATE handlers)
+ppchibicc_enable_closed_program(program TYPES -all OPTIMIZATION 2)
+```
+
+Для `STATIC` функция включает компиляцию в IR и передаёт потребителям
+`--closed-archive` через интерфейс target. Обычные зависимости между
+библиотеками задаются через `target_link_libraries`; замкнутые архивы
+передаются транзитивно. Параметры `TYPES`, `FAMILIES`, `C_FUNCTIONS`, `C_DATA`,
+`OPTIMIZATION` и `REPORT` остаются на конечном исполняемом target.
+
+Готовый архив можно подключить без повторной компиляции:
+
+```cmake
+add_library(handlers STATIC IMPORTED)
+set_target_properties(handlers PROPERTIES
+  IMPORTED_LOCATION "/path/to/libhandlers.a")
+ppchibicc_enable_closed_program(handlers)
+```
+
+Обычные библиотеки C не получают этот вызов. Их машинные `.a` и `.so`
+линкуются после преобразования IR; используемый из IR внешний C-интерфейс
+нужно перечислить на конечном приложении, включая вызовы из модулей 4П-библиотеки.
+
+Готовый проект [closed-archive](../examples/llvm/closed-archive) можно проверить так:
+
+```sh
+cmake -S examples/llvm/closed-archive -B build-closed-archive \
+  -DCMAKE_C_COMPILER="$PWD/bin/ppchibicc"
+cmake --build build-closed-archive
+ctest --test-dir build-closed-archive --output-on-failure
+```
+
+Для проверки импорта передайте при конфигурации нового каталога сборки
+`-DPPC_ARCHIVE_PATH=/absolute/path/to/libregistry_handlers.a`.
+
 ## Обычные цели CMake
 
 Готовый пример использует стандартные `add_executable`, объектную библиотеку,
@@ -476,6 +566,7 @@ bin/ppchibicc --closed-program --closed-type=-all -O2 snake.c -o snake
 | libc / POSIX | Перечисленные в runtime функции и данные; обычная линковка libc |
 | libm | Поддержанные математические функции и `-lm` |
 | Собственные C/4П-модули | Исходники, raw `.ll` от ppchibicc или объекты `--closed-program -c` |
+| Библиотеки промежуточных модулей 4П | `--closed-archive=PATH`, все IR-члены регулярного `.a` участвуют в анализе |
 | Обычные библиотеки C: ELF `.o`, `.a`, `.so`, `.so.1`, `-lfoo` / `-L...` | Поддержаны с явно заявленным внешним C-интерфейсом |
 | Готовые машинные модули/архивы с конструкциями 4П | Не поддержаны: регистрации должны участвовать в анализе IR |
 

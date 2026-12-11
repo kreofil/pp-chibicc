@@ -750,6 +750,218 @@ int main(void) { all.one a; Other.one b; return pick_all<&a>() != 1 || pick_othe
         run(options.compiler, '--closed-program', *self.objects, '-o', exe,
             '--closed-report='+str(exe), failure=True)
 
+    def ir_archive(self, name, objects=None):
+        path = self.out/(name+'.a')
+        if path.exists():
+            path.unlink()
+        run('ar', 'qc', path, *(self.objects[1:] if objects is None else objects))
+        return path
+
+    @staticmethod
+    def ar_member(name, data):
+        header = (name.encode().ljust(16, b' ')+b'0'.ljust(12, b' ')+b'0'.ljust(6, b' ')+
+                  b'0'.ljust(6, b' ')+b'100644'.ljust(8, b' ')+str(len(data)).encode().ljust(10, b' ')+b'`\n')
+        assert len(header) == 60
+        return header+data+(b'\n' if len(data) % 2 else b'')
+
+    def test_ir_archives_include_registration_only_members(self):
+        archive = self.ir_archive("IR registrations ' space")
+        for level in ('0', '2'):
+            exe = self.compile('archive-O'+level, [self.objects[0], archive],
+                               ['--closed-archive='+str(archive), '--closed-type=-all', '-O'+level])
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual([dict(path=str(archive.resolve()), selection='all-members', member_count=2,
+                                  sha256=hashlib.sha256(archive.read_bytes()).hexdigest())], report['closed_archives'])
+            members = [row for row in report['inputs'] if 'member' in row]
+            self.assertEqual(['special.o', 'default.o'], [row['member'] for row in members])
+            self.assertEqual([0, 1], [row['member_index'] for row in members])
+            self.assertEqual([], report['native_inputs'])
+        # Repeating the archive, including a symlink alias on the link line,
+        # must not register its translation units a second time.
+        alias = self.out/'IR-archive-alias.a'
+        if alias.is_symlink():
+            alias.unlink()
+        alias.symlink_to(archive.resolve())
+        self.compile('archive-repeated', [self.sources[0], alias],
+                     ['--closed-archive='+str(archive), '--closed-archive='+str(alias)])
+        raw = self.out/'archive-raw-handler.ll'
+        run(options.compiler, '-S', '-emit-llvm', self.sources[1], '-o', raw)
+        mixed_ir = self.ir_archive('raw-ll-and-closed-objects', [raw, self.objects[2]])
+        self.compile('archive-raw-ll', [self.objects[0]], ['--closed-archive='+str(mixed_ir)])
+        complete = self.ir_archive('complete-program', self.objects)
+        exe = self.out/'archive-only.exe'
+        run(options.compiler, '--closed-program', '--closed-archive='+str(complete), '-O2', '-o', exe)
+        self.assertEqual('closed registry OK\n', run(exe).stdout)
+        report = json.loads(Path(str(exe)+'.closed.json').read_text())
+        self.assertEqual(3, len(report['inputs']))
+        self.assertTrue(all('member' in row for row in report['inputs']))
+        ir = self.out/'archived-program.ll'
+        run(options.compiler, '--closed-program', '--closed-archive='+str(complete),
+            '-S', '-emit-llvm', '-o', ir)
+        run(options.llvm_as, ir, '-o', self.out/'archived-program.bc')
+
+    def test_ir_archive_long_and_duplicate_member_names(self):
+        first, second = self.out/'members-one', self.out/'members-two'
+        for folder in (first, second):
+            folder.mkdir(exist_ok=True)
+        one, two = first/'handler.o', second/'handler.o'
+        shutil.copyfile(self.objects[1], one)
+        shutil.copyfile(self.objects[2], two)
+        archive = self.ir_archive('duplicate-member-names', [one, two])
+        exe = self.compile('archive-duplicate-names', [self.objects[0]], ['--closed-archive='+str(archive)])
+        report = json.loads(Path(str(exe)+'.closed.json').read_text())
+        self.assertEqual(['handler.o', 'handler.o'], [row['member'] for row in report['inputs'][1:]])
+        one = first/'special registration with a very long name.o'
+        two = second/'default registration with a very long name.o'
+        shutil.copyfile(self.objects[1], one)
+        shutil.copyfile(self.objects[2], two)
+        archive = self.ir_archive('long-member-names', [one, two])
+        self.assertIn(b'//', archive.read_bytes())
+        exe = self.compile('archive-long-names', [self.objects[0]], ['--closed-archive='+str(archive)])
+        report = json.loads(Path(str(exe)+'.closed.json').read_text())
+        self.assertEqual([one.name, two.name], [row['member'] for row in report['inputs'][1:]])
+
+    def test_bsd_ir_archive_names_are_not_extraction_paths(self):
+        archive = self.out/'bsd-handlers.a'
+        special = b'../archive-should-not-be-extracted.o'
+        default = b'default registration with a long BSD name.o\0\0'
+        raw = b'!<arch>\n'+self.ar_member('__.SYMDEF/', b'\0'*8)
+        for name, obj in [(special, self.objects[1]), (default, self.objects[2])]:
+            raw += self.ar_member('#1/'+str(len(name)), name+obj.read_bytes())
+        archive.write_bytes(raw)
+        escaped = self.out.parent/'archive-should-not-be-extracted.o'
+        self.assertFalse(escaped.exists())
+        exe = self.compile('archive-bsd', [self.objects[0]], ['--closed-archive='+str(archive)])
+        report = json.loads(Path(str(exe)+'.closed.json').read_text())
+        self.assertEqual(special.decode(), report['inputs'][1]['member'])
+        self.assertFalse(escaped.exists())
+
+    def test_ir_archives_preserve_open_type_and_multimethod_closure(self):
+        examples = [('ppc-open-static', 'open static registry OK\n'),
+                    ('ppc-open-multimethod', 'open multimethod registry OK\n'),
+                    ('ppc-open-nullptr', 'open nullptr registry OK\n'),
+                    ('ppc-open-union', 'open union registry OK\n')]
+        for name, expected in examples:
+            folder = self.root/'test'/name
+            objects = []
+            for unit in ('first', 'second'):
+                obj = self.out/(name+'-'+unit+'.o')
+                run(options.compiler, '--closed-program', '-c', folder/(unit+'.c'), '-o', obj)
+                objects.append(obj)
+            archive = self.ir_archive('archive-'+name, objects)
+            for level in ('0', '2'):
+                exe = self.out/(name+'-archive-O'+level)
+                run(options.compiler, '--closed-program', '--closed-type=-all', '-O'+level,
+                    '--closed-archive='+str(archive), folder/'main.c', '-o', exe)
+                self.assertEqual(expected, run(exe).stdout)
+                report = json.loads(Path(str(exe)+'.closed.json').read_text())
+                self.assertTrue(report['state_optimization_applied'])
+                self.assertEqual(2, report['closed_archives'][0]['member_count'])
+
+    def test_invalid_ir_archives_preserve_outputs(self):
+        valid = self.ir_archive('valid-for-errors')
+        _, _, native, _ = self.native_fixture('mixed-archive')
+        mixed = self.ir_archive('mixed-IR-native', [self.objects[1], native])
+        duplicate = self.ir_archive('duplicate-unit', self.objects)
+        missing = self.ir_archive('missing-default', [self.objects[1]])
+        bad = self.out/'bad-archive-metadata.o'
+        bad.write_text(self.objects[1].read_text().replace('ppchibicc.dispatch.v2', 'ppchibicc.dispatch.v1'))
+        outdated = self.ir_archive('outdated-archive', [bad])
+        fixtures = [(mixed, 'non-IR member'), (duplicate, 'present in more than one input'),
+                    (missing, 'missing required PPC handlers'), (outdated, 'v2 runtime metadata')]
+        for name, raw, needle in [
+                ('not-ar', b'not an archive', 'not a regular IR archive'),
+                ('thin', b'!<thin>\n', 'thin IR archives'),
+                ('empty', b'!<arch>\n', 'contains no modules'),
+                ('truncated', valid.read_bytes()[:-3], 'truncated archive member'),
+                ('gnu-name', b'!<arch>\n'+self.ar_member('/123', b'x'), 'invalid GNU archive name'),
+                ('bsd-name', b'!<arch>\n'+self.ar_member('#1/99', b'x'), 'invalid BSD archive name'),
+                ('padding', b'!<arch>\n'+self.ar_member('x.o/', b'x')[:-1]+b'X', 'invalid padding')]:
+            path = self.out/(name+'.a')
+            path.write_bytes(raw)
+            fixtures.append((path, needle))
+        exe, report = self.out/'archive-errors.exe', self.out/'archive-errors.exe.closed.json'
+        for archive, needle in fixtures:
+            exe.write_text('old executable')
+            report.write_text('old report')
+            error = run(options.compiler, '--closed-program', self.objects[0],
+                        '--closed-archive='+str(archive), '-o', exe, failure=True)
+            self.assertIn(needle, error.stderr)
+            self.assertEqual('old executable', exe.read_text())
+            self.assertEqual('old report', report.read_text())
+        error = run(options.compiler, '--closed-program', self.objects[0], valid, '-o', exe, failure=True)
+        self.assertIn('--closed-archive=', error.stderr)
+        for flags in ([], ['--closed-program', '-c'], ['--closed-program', '-E'], ['--closed-program', '-M']):
+            error = run(options.compiler, *flags, self.sources[0], '--closed-archive='+str(valid),
+                        '-o', exe, failure=True)
+            self.assertIn('--closed-archive', error.stderr)
+        error = run(options.compiler, '--closed-program', '--closed-archive=', failure=True)
+        self.assertIn('empty --closed-archive', error.stderr)
+        before = valid.read_bytes()
+        run(options.compiler, '--closed-program', self.objects[0], '--closed-archive='+str(valid),
+            '-o', valid, failure=True)
+        self.assertEqual(before, valid.read_bytes())
+
+    def test_cmake_ir_archive_and_prebuilt_import(self):
+        sources = self.out/'archive-cmake-sources'
+        shutil.copytree(self.example, sources, dirs_exist_ok=True)
+        build = self.out/'IR archive cmake build'
+        run(options.cmake, '-S', self.root/'examples/llvm/closed-archive', '-B', build,
+            '-DCMAKE_C_COMPILER='+str(options.compiler), '-DCLOSED_REGISTRY_SOURCE_DIR='+str(sources))
+        run(options.cmake, '--build', build)
+        exe, archive = build/'closed-registry', build/'libregistry_handlers.a'
+        self.assertEqual('closed registry OK\n', run(exe).stdout)
+        report = json.loads(Path(str(exe)+'.closed.json').read_text())
+        self.assertEqual(str(archive.resolve()), report['closed_archives'][0]['path'])
+        stamp = exe.stat().st_mtime_ns
+        run(options.cmake, '--build', build)
+        self.assertEqual(stamp, exe.stat().st_mtime_ns)
+        time.sleep(1.05)
+        with (sources/'api.h').open('a') as stream:
+            stream.write('\n/* Rebuild the IR archive and its application. */\n')
+        run(options.cmake, '--build', build)
+        self.assertGreater(exe.stat().st_mtime_ns, stamp)
+        imported = self.out/'IR archive imported build'
+        run(options.cmake, '-S', self.root/'examples/llvm/closed-archive', '-B', imported,
+            '-DCMAKE_C_COMPILER='+str(options.compiler), '-DPPC_ARCHIVE_PATH='+str(archive.resolve()))
+        run(options.cmake, '--build', imported)
+        self.assertEqual('closed registry OK\n', run(imported/'closed-registry').stdout)
+        run(Path(options.cmake).with_name('ctest'), '--test-dir', imported, '--output-on-failure')
+        run(options.cmake, '--build', build, '--target', 'clean')
+        self.assertFalse(archive.exists())
+        self.assertFalse(Path(str(exe)+'.closed.json').exists())
+
+    def test_cmake_transitive_ir_archives_with_a_native_c_library(self):
+        sources, build = self.out/'transitive archive sources', self.out/'transitive archive build'
+        sources.mkdir(exist_ok=True)
+        shutil.copyfile(self.example/'api.h', sources/'api.h')
+        shutil.copyfile(self.example/'main.c', sources/'main.c')
+        shutil.copyfile(self.example/'default.c', sources/'default.c')
+        (sources/'special.c').write_text('int c_increment(int);\n'+
+            (self.example/'special.c').read_text().replace('500 + x', 'c_increment(499 + x)'))
+        (sources/'native.c').write_text('int c_increment(int x) { return x + 1; }\n')
+        (sources/'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.16)
+project(transitive_archives C)
+include("'''+str(self.root/'cmake/PpchibiccClosedProgram.cmake')+'''")
+add_library(defaults STATIC default.c)
+ppchibicc_enable_closed_program(defaults)
+add_library(special STATIC special.c)
+ppchibicc_enable_closed_program(special)
+add_library(native STATIC native.c)
+target_link_libraries(special PUBLIC defaults native)
+add_executable(program main.c)
+target_link_libraries(program PRIVATE special)
+ppchibicc_enable_closed_program(program TYPES -all C_FUNCTIONS c_increment)
+''')
+        run(options.cmake, '-S', sources, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler))
+        run(options.cmake, '--build', build)
+        self.assertEqual('closed registry OK\n', run(build/'program').stdout)
+        report = json.loads((build/'program.closed.json').read_text())
+        self.assertEqual(['registry_combine'], report['selected_families'])
+        self.assertEqual(2, len(report['closed_archives']))
+        self.assertEqual(['libnative.a'], [Path(row['path']).name for row in report['native_inputs']])
+        self.assertEqual(['c_increment'], report['audit']['external_c_symbols']['functions'])
+
     def test_cmake_incremental_build_and_clean(self):
         sources = self.out/'cmake sources'
         shutil.copytree(self.example, sources, dirs_exist_ok=True)

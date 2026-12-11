@@ -1,7 +1,24 @@
-# PPC extension snapshot 41
+# PPC extension snapshot 42
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+Repeatable --closed-archive=PATH includes every raw ppchibicc IR member of a
+regular GNU/BSD ar archive before whole-program analysis, including registration-
+only members without ordinary symbol references. Positional copies of declared
+archives and symlink aliases are consumed once. Closed archives may contain
+marked -c objects or raw .ll units; native/IR mixtures, thin archives, malformed
+containers, duplicate translation units and stale metadata fail before publishing
+outputs. Members are written only to generated temporary names, never their own
+archive paths; duplicate basenames retain distinct member indices. The manifest
+records archive hashes/all-member selection and original member identities/hashes.
+CMake now accepts STATIC libraries, including prebuilt imported STATIC targets,
+in ppchibicc_enable_closed_program and propagates --closed-archive transitively.
+Ordinary native C archives still link after IR transformation with their explicit
+C interface. The closed-archive example exercises building/importing IR libraries;
+tests cover native dependencies, transitive archives, completeness, all supported
+selected-open type forms and preserved output on errors. The IR-object marker,
+PPC source/object/registration ABI and ordinary compilation modes are unchanged.
 
 Closed executables can link ordinary C ELF objects, archives and shared libraries
 (including versioned .so names), -L/-l and bounded rpath/archive-group linker

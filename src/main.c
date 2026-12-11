@@ -24,6 +24,7 @@ static bool opt_emit_llvm;
 static bool opt_closed_program;
 static StringArray opt_closed_families;
 static StringArray opt_closed_types;
+static StringArray opt_closed_archives;
 static StringArray opt_closed_c_functions;
 static StringArray opt_closed_c_data;
 static char *opt_closed_report;
@@ -62,6 +63,7 @@ static void usage(int status) {
   fprintf(stderr, "  --closed-type=NAME    close a named PPC registry (open union requires sizeof)\n");
   fprintf(stderr, "  --closed-type=-all    select every described PPC generalization\n");
   fprintf(stderr, "  --closed-report=PATH  final closure manifest (default: OUTPUT.closed.json)\n");
+  fprintf(stderr, "  --closed-archive=PATH  include every raw PPC IR member of an archive\n");
   fprintf(stderr, "  --closed-c-function=NAME / --closed-c-data=NAME  declare a plain-C external symbol\n");
   fprintf(stderr, "  -O0/-O1/-O2/-O3/-Os/-Oz  LLVM optimization level (default: -O0)\n");
   fprintf(stderr, "  PPCHIBICC_LLVM_OPT / PPCHIBICC_LLVM_LLC override tool paths\n");
@@ -211,6 +213,11 @@ static void parse_args(int argc, char **argv) {
     if (!strncmp(argv[i], "--closed-report=", 16)) {
       opt_closed_report = argv[i] + 16;
       if (!*opt_closed_report) error("empty --closed-report");
+      continue;
+    }
+    if (!strncmp(argv[i], "--closed-archive=", 17)) {
+      if (!argv[i][17]) error("empty --closed-archive");
+      strarray_push(&opt_closed_archives, argv[i] + 17);
       continue;
     }
     if (!strncmp(argv[i], "--closed-c-function=", 20)) {
@@ -439,10 +446,12 @@ static void parse_args(int argc, char **argv) {
   for (int i = 0; i < idirafter.len; i++)
     strarray_push(&include_paths, idirafter.data[i]);
 
-  if (input_paths.len == 0)
+  if (input_paths.len == 0 && !opt_closed_archives.len)
     error("no input files");
 
   if (opt_closed_program) {
+    if (opt_closed_archives.len && (opt_c || opt_E || opt_M))
+      error("--closed-archive is a link-stage option");
     if ((opt_closed_c_functions.len || opt_closed_c_data.len) && (opt_c || opt_E || opt_M))
       error("--closed-c-function and --closed-c-data are link-stage options");
     if (opt_closed_types.len && (opt_E || opt_M))
@@ -454,6 +463,8 @@ static void parse_args(int argc, char **argv) {
     if (opt_c && (opt_closed_families.len || opt_closed_types.len || opt_closed_report))
       error("--closed-family, --closed-type and --closed-report are link-stage options");
     opt_backend = BACKEND_LLVM;
+  } else if (opt_closed_archives.len) {
+    error("--closed-archive requires --closed-program");
   } else if (opt_closed_c_functions.len || opt_closed_c_data.len) {
     error("--closed-c-function and --closed-c-data require --closed-program");
   } else if (opt_closed_families.len || opt_closed_types.len || opt_closed_report) {
@@ -1000,8 +1011,9 @@ static void build_closed_program(int argc, char **argv) {
   if (report && !strcmp(report, "-")) error("closed report requires a file output");
   if (report && !strcmp(canonical_output(report), canonical_output(output)))
     error("closed report and program output must be distinct");
-  for (int i = 0; i < input_paths.len; i++) {
-    char *input = input_paths.data[i];
+  for (int i = 0; i < input_paths.len + opt_closed_archives.len; i++) {
+    char *input = i < input_paths.len ? input_paths.data[i] :
+      opt_closed_archives.data[i - input_paths.len];
     if ((output && strcmp(output, "-") && !strcmp(canonical_output(output), canonical_output(input))) ||
         (report && !strcmp(canonical_output(report), canonical_output(input))))
       error("closed-program output would overwrite an input: %s", input);
@@ -1022,6 +1034,11 @@ static void build_closed_program(int argc, char **argv) {
     }
     if (input[0] == '-' && strcmp(input, "-"))
       error("unsupported closed-program input/linker flag: %s", input);
+    bool archived = false;
+    for (int j = 0; j < opt_closed_archives.len; j++)
+      if (!strcmp(canonical_output(input), canonical_output(opt_closed_archives.data[j])))
+        archived = true;
+    if (archived) continue; // CMake also puts the declared archive on the link line.
     FileType type = get_file_type(input);
     if (opt_c && type != FILE_C)
       error("closed-program -c requires C/4P source: %s", input);
@@ -1060,7 +1077,7 @@ static void build_closed_program(int argc, char **argv) {
     }
   }
   if (opt_c) return;
-  if (!modules.len) error("closed program has no user modules");
+  if (!modules.len && !opt_closed_archives.len) error("closed program has no user modules");
   char *ir = create_closed_tmpfile(".ll");
   char *audit = create_closed_tmpfile(".json");
   StringArray command = {};
@@ -1090,6 +1107,8 @@ static void build_closed_program(int argc, char **argv) {
   for (int i = 0; i < opt_closed_types.len; i++) {
     strarray_push(&command, format("--type=%s", opt_closed_types.data[i]));
   }
+  for (int i = 0; i < opt_closed_archives.len; i++)
+    strarray_push(&command, format("--archive=%s", opt_closed_archives.data[i]));
   for (int i = 0; i < opt_closed_c_functions.len; i++)
     strarray_push(&command, format("--c-function=%s", opt_closed_c_functions.data[i]));
   for (int i = 0; i < opt_closed_c_data.len; i++)

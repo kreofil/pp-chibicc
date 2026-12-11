@@ -544,9 +544,87 @@ def atomic_outputs(outputs):
                 os.unlink(temporary)
 
 
+def archive_members(raw, label):
+    """Read regular GNU/BSD ar without extracting member-supplied paths."""
+    if raw.startswith(b'!<thin>\n'):
+        raise ValueError('thin IR archives are unsupported; create a regular archive: '+label)
+    if not raw.startswith(b'!<arch>\n'):
+        raise ValueError('not a regular IR archive: '+label)
+    offset, members, names = 8, [], None
+    while offset < len(raw):
+        header = raw[offset:offset+60]
+        if len(header) != 60 or header[58:] != b'`\n' or not header[48:58].strip().isdigit():
+            raise ValueError('malformed archive header: '+label)
+        size = int(header[48:58].strip())
+        offset += 60
+        end = offset + size
+        if end + size % 2 > len(raw) or (size % 2 and raw[end:end+1] != b'\n'):
+            raise ValueError('truncated archive member or invalid padding: '+label)
+        name, payload = header[:16].rstrip(), raw[offset:end]
+        offset = end + size % 2
+        if name == b'//':
+            if names is not None:
+                raise ValueError('duplicate archive name table: '+label)
+            names = payload
+        else:
+            members.append((name, payload))
+    result = []
+    for name, payload in members:
+        if name in (b'/', b'/SYM64/'):
+            continue
+        if name.startswith(b'#1/'):
+            if not name[3:].isdigit() or int(name[3:]) > len(payload):
+                raise ValueError('invalid BSD archive name: '+label)
+            length = int(name[3:])
+            name, payload = payload[:length].rstrip(b'\0'), payload[length:]
+        elif name.startswith(b'/'):
+            if not name[1:].isdigit() or names is None or int(name[1:]) >= len(names):
+                raise ValueError('invalid GNU archive name reference: '+label)
+            start = int(name[1:])
+            if start and names[start-1:start] != b'\n':
+                raise ValueError('invalid GNU archive name boundary: '+label)
+            end = names.find(b'\n', start)
+            if end < 0:
+                raise ValueError('unterminated GNU archive name: '+label)
+            name = names[start:end]
+            if name.endswith(b'/'):
+                name = name[:-1]
+        else:
+            if name.endswith(b'/'):
+                name = name[:-1]
+        if name in (b'__.SYMDEF', b'__.SYMDEF SORTED', b'__.SYMDEF_64', b'__.SYMDEF_64 SORTED'):
+            continue
+        if not name or b'\0' in name:
+            raise ValueError('invalid archive member name: '+label)
+        result.append((name.decode('utf-8'), payload))
+    return result
+
+
+def expand_archives(paths, archives, work):
+    expanded, origins, records = list(paths), {}, []
+    for archive_index, archive in enumerate(archives):
+        raw = archive.read_bytes()
+        members = archive_members(raw, str(archive))
+        if not members:
+            raise ValueError('IR archive contains no modules: '+str(archive))
+        records.append(dict(path=str(archive), sha256=hashlib.sha256(raw).hexdigest(),
+                            member_count=len(members), selection='all-members'))
+        for index, (name, data) in enumerate(members):
+            closed = data.startswith(CLOSED_OBJECT_HEADER)
+            if not closed and not data.startswith(b'; ppchibicc experimental LLVM IR backend '):
+                raise ValueError('IR archive contains a non-IR member: '+str(archive)+'('+name+
+                                 '); keep native C objects in a separate library')
+            path = work/('archive-'+str(archive_index)+'-'+str(index)+('.o' if closed else '.ll'))
+            path.write_bytes(data)
+            expanded.append(path)
+            origins[path] = dict(path=str(archive), member=name, member_index=index)
+    return expanded, origins, records
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('modules', nargs='+', type=Path)
+    parser.add_argument('modules', nargs='*', type=Path)
+    parser.add_argument('--archive', action='append', default=[], type=Path, help='include all raw IR members of a regular ar archive')
     parser.add_argument('--closed-program', action='store_true', help='assert these are all PPC registration modules')
     parser.add_argument('--allow-empty', action='store_true', help='permit a complete program without eligible tables')
     parser.add_argument('--quiet', action='store_true')
@@ -572,13 +650,23 @@ def main():
         c_functions, c_data = c_interface(args.c_function, args.c_data)
         report_path = args.report or Path(str(args.output)+'.json')
         paths = [path.resolve() for path in args.modules]
+        archives = list(dict.fromkeys(path.resolve() for path in args.archive))
+        if not paths and not archives:
+            raise ValueError('closed program has no IR modules or archives')
         native_paths = [path.resolve() for path in args.native_input]
         outputs = [args.output.resolve(), report_path.resolve()]
         if (len(set(paths)) != len(paths) or len(set(outputs)) != 2 or
-                (set(paths) | set(native_paths)) & set(outputs) or set(paths) & set(native_paths)):
+                (set(paths) | set(native_paths) | set(archives)) & set(outputs) or
+                set(paths) & set(native_paths) or set(archives) & (set(paths) | set(native_paths))):
             raise ValueError('inputs and outputs must be distinct')
-        native_inputs = [dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-                         for path in dict.fromkeys(native_paths)]
+        native_inputs = []
+        for path in dict.fromkeys(native_paths):
+            raw = path.read_bytes()
+            if raw.startswith(b'!<arch>\n') and any(
+                    data.startswith((CLOSED_OBJECT_HEADER, b'; ppchibicc experimental LLVM IR backend '))
+                    for _, data in archive_members(raw, str(path))):
+                raise ValueError('native archive contains raw PPC IR; declare --closed-archive='+str(path))
+            native_inputs.append(dict(path=str(path), sha256=hashlib.sha256(raw).hexdigest()))
         versions = []
         for tool in [args.llvm_as, args.llvm_opt, args.llvm_link]+([args.llvm_llc] if args.llvm_llc else []):
             match = re.search(r'LLVM version (\d+)\.', run(tool, '--version'))
@@ -587,31 +675,35 @@ def main():
             versions.append(int(match[1]))
         if len(set(versions)) != 1 or versions[0] < 19:
             raise ValueError('LLVM tools must have the same major version, at least 19')
-        inputs = []
-        for path in paths:
-            raw = path.read_bytes()
-            closed_object = raw.startswith(CLOSED_OBJECT_HEADER)
-            if path.suffix != '.ll' and not (path.suffix == '.o' and closed_object):
-                raise ValueError('only raw .ll units or ppchibicc closed-program .o objects are supported: '+str(path))
-            text = raw.decode('utf-8')
-            if not closed_object and not text.startswith('; ppchibicc experimental LLVM IR backend '):
-                raise ValueError('input must be raw ppchibicc IR before optimization/linking: '+str(path))
-            if ('target triple = "'+TARGET+'"\n' not in text or
-                    'target datalayout = "'+LAYOUT+'"\n' not in text):
-                raise ValueError('input must use the supported Linux x86-64 target and data layout: '+str(path))
-            records = metadata(text)
-            if any(record[0] != ('string', 'ppchibicc.dispatch.v2') for _, record in records):
-                raise ValueError('static dispatch requires v2 runtime metadata: '+str(path))
-            units, _ = dispatch.read_module(path)
-            source = re.search(r'^source_filename = '+dispatch.STRING+r'$', text, re.M)
-            if len(units) != 1 or not source or units != {dispatch.unescape(source[1])}:
-                raise ValueError('input must describe exactly its own translation unit: '+str(path))
-            inputs.append(dict(path=str(path), source=next(iter(units)), sha256=hashlib.sha256(raw).hexdigest()))
-        raw_report = dispatch.collect(paths, args.max_cells)
-        check_completeness(raw_report)
-        requested = set(args.family)
         with tempfile.TemporaryDirectory(prefix='ppc-static-') as temporary:
             work = Path(temporary)
+            paths, origins, archive_records = expand_archives(paths, archives, work)
+            inputs = []
+            for path in paths:
+                origin = origins.get(path)
+                label = origin['path']+'('+origin['member']+')' if origin else str(path)
+                raw = path.read_bytes()
+                closed_object = raw.startswith(CLOSED_OBJECT_HEADER)
+                if path.suffix != '.ll' and not (path.suffix == '.o' and closed_object):
+                    raise ValueError('only raw .ll units or ppchibicc closed-program .o objects are supported: '+label)
+                text = raw.decode('utf-8')
+                if not closed_object and not text.startswith('; ppchibicc experimental LLVM IR backend '):
+                    raise ValueError('input must be raw ppchibicc IR before optimization/linking: '+label)
+                if ('target triple = "'+TARGET+'"\n' not in text or
+                        'target datalayout = "'+LAYOUT+'"\n' not in text):
+                    raise ValueError('input must use the supported Linux x86-64 target and data layout: '+label)
+                records = metadata(text)
+                if any(record[0] != ('string', 'ppchibicc.dispatch.v2') for _, record in records):
+                    raise ValueError('static dispatch requires v2 runtime metadata: '+label)
+                units, _ = dispatch.read_module(path)
+                source = re.search(r'^source_filename = '+dispatch.STRING+r'$', text, re.M)
+                if len(units) != 1 or not source or units != {dispatch.unescape(source[1])}:
+                    raise ValueError('input must describe exactly its own translation unit: '+label)
+                inputs.append(dict(origins.get(path, dict(path=str(path))), source=next(iter(units)),
+                                   sha256=hashlib.sha256(raw).hexdigest()))
+            raw_report = dispatch.collect(paths, args.max_cells)
+            check_completeness(raw_report)
+            requested = set(args.family)
             modules = []
             for i, path in enumerate(paths):
                 bc = work / (str(i)+'.bc')
@@ -662,6 +754,7 @@ def main():
                             target=TARGET, datalayout=LAYOUT, inputs=inputs,
                             external_c=dict(functions=sorted(c_functions), data=sorted(c_data)),
                             native_inputs=native_inputs, native_link_args=args.native_link_arg,
+                            closed_archives=archive_records,
                             native_input_contract='plain-c-without-ppc-registrations',
                             selected_families=sorted(chosen), closed_types=sorted(selected_types),
                             closed_type_selectors=sorted(type_selectors))
