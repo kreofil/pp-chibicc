@@ -35,6 +35,8 @@ closing types; see the [named-type example](examples/source-close/named-types).
 and compiler-checked extents during preparation. The
 [conditional-bound example](examples/source-close/conditional-arrays) uses ?:
 in enum initializers, typedefs and specialization fields.
+[Built-in integer casts](examples/source-close/integer-casts) preserve C integer
+promotions, boolean normalization and target widths during source preparation.
 [Recursive C records](examples/source-close/recursive-types) support pointer
 links with finite object layouts and cross-unit dependency checks.
 [C enumerations](examples/source-close/c-enums) include checked enumerator values

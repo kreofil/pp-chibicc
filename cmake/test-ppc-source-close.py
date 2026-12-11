@@ -142,6 +142,155 @@ int from_extra(void) {
                  for name in ('main.ppc', 'extra.ppc', 'types.pph')}
         return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
 
+    def prepare_cast_fixture(self):
+        example = options.source_dir/'examples/source-close/integer-casts'
+        paths = {name: self.source('casts/'+name, (example/name).read_text())
+                 for name in ('main.ppc', 'extra.ppc', 'types.pph')}
+        return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
+
+    def test_integer_casts_values_promotions_and_precedence(self):
+        cases = [
+            ('(unsigned char)257+1', 2), ('(signed char)255+3', 2), ('(char)255+3', 2),
+            ('(short)65535+3', 2), ('(unsigned short)65535+1', 65536),
+            ('(unsigned short int)65537+1', 2), ('(signed short int)65535+3', 2),
+            ('(int)0xffffffffU+4', 3), ('(signed int)0xffffffffU+4', 3),
+            ('(unsigned int)-1>>30', 3), ('(unsigned)-1>>30', 3), ('(signed)-1+4', 3),
+            ('(long)(int)0xffffffffU+4', 3), ('(unsigned long)(int)-1>>62', 3),
+            ('(long long)-1+4', 3), ('(long long unsigned int)-1>>62', 3),
+            ('(int long signed)-1+4', 3), ('(int signed long long)-1+4', 3),
+            ('(const volatile unsigned char)257+1', 2),
+            ('(unsigned const short volatile int)65537+1', 2),
+            ('(int)((long)2147483647+1-2147483645)', 3),
+            ('(unsigned)((long)1<<40)', 0),
+            ('-(unsigned char)1+4', 3), ('~(unsigned char)255+260', 4),
+            ('(unsigned char)1<<8', 256), ('(unsigned char)255+1==256', 1),
+            ('(unsigned char)255<(signed char)-1', 0),
+            ('((unsigned)(unsigned short)65535<<16)>>30', 3),
+            ('(unsigned char)((unsigned)65535*(unsigned)65535)', 1),
+            ('(unsigned char)(COUNT+256)', 3), ('(unsigned char)COUNT+256-255', 4),
+            ('((unsigned char)0 ? 1/0 : (unsigned short)3)', 3),
+            ('(1 ? (signed char)-1 : (unsigned char)3)+4', 3),
+            ('(1 ? (short)-1 : 0U)>>30', 3),
+            ('(bool)256', 1), ('(_Bool)0', 0), ('(_Bool)-256', 1),
+            ('(bool)(1ULL<<63)', 1), ('~(bool)0+4', 3), ('-(bool)2+4', 3),
+            ('(_Bool)2<<2', 4), ('(unsigned char)(bool)256+1', 2),
+            ('true+true+false', 2), ('~false+4', 3), ('true ? COUNT : 1/0', 3),
+        ]
+        fields = ''.join(' int f'+str(i)+'[('+expr+')+1];\n' for i, (expr, _) in enumerate(cases))
+        source = self.source('cast-values.ppc', 'enum { COUNT=3 };\nstruct Data {} case {\n'+fields+'};\n')
+        self.analyze(source, extra=['--prepare'])
+        observed = self.report()['generalizations'][0]['observations'][0]['members']
+        self.assertEqual([[value+1] for _, value in cases], [f['array_bounds'] for f in observed])
+
+    def test_integer_casts_enum_values_and_dependencies(self):
+        source = self.source('cast-enum.ppc', '''enum { RAW=259, COUNT=(unsigned char)RAW,
+ NEG=(signed char)255, WIDTH=(unsigned short)(COUNT+1), FLAG=(bool)RAW };
+typedef int Row[(unsigned)WIDTH];
+struct Data { char label[(bool)RAW+2]; } case { Row row; int values[(short)COUNT]; };
+int main(void){struct Data.row x; x.row[3]=7; return sizeof(x.row)!=16 || sizeof(x.label)!=3 || NEG!=-1 || FLAG!=1 || x.row[3]!=7;}
+''')
+        self.analyze(source, extra=['--prepare'])
+        nodes = {n['name']: n for n in self.report()['generalizations'][0]['type_dependencies']['nodes']}
+        self.assertEqual(3, nodes['enumerator COUNT']['value'])
+        self.assertEqual(4, nodes['enumerator WIDTH']['value'])
+        self.assertEqual(['enumerator RAW'], nodes['enumerator COUNT']['requires'])
+        self.assertEqual(['enumerator COUNT'], nodes['enumerator WIDTH']['requires'])
+        self.assertEqual(['enumerator WIDTH'], nodes['typedef Row']['requires'])
+        run(self.compile_prepared())
+
+    def test_integer_casts_reject_bad_arithmetic_and_preserve_output(self):
+        good = self.source('cast-good.ppc', 'struct Data {} case { int values[(unsigned char)259]; };\n')
+        self.analyze(good, extra=['--prepare'])
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        for expr, reason in [
+            ('(long)(2147483647+1)', 'signed integer overflow'),
+            ('(unsigned short)65535*(unsigned short)65535', 'signed integer overflow'),
+            ('(unsigned short)65535<<16', 'signed integer overflow'),
+            ('(unsigned char)1<<32', 'shift count'), ('(bool)1<<-1', 'shift count'),
+            ('(int)(1/0)', 'division by zero'), ('(bool)(1/0)', 'division by zero'),
+            ('(unsigned char)256', 'positive int range'), ('(signed char)128', 'positive int range'),
+            ('(unsigned)-1', 'positive int range'),
+        ]:
+            with self.subTest(expression=expr):
+                source = self.source('cast-bad.ppc', 'struct Data {} case { int values['+expr+']; };\n')
+                result = self.analyze(source, extra=['--prepare'], expected=2)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
+    def test_integer_casts_reject_unsupported_and_invalid_types(self):
+        for expr in ['(Byte)3', '(enum Code)3', '(struct Record)3', '(void)3', '(float)3',
+                     '(double)3', '(int*)3', '(int[2])3', '(int(*)(void))3', '(_Atomic int)3',
+                     '(restrict int)3', '(unsigned unsigned)3', '(signed unsigned int)3',
+                     '(int int)3', '(short long)3', '(long long long)3', '(short short)3',
+                     '(char int)3', '(unsigned bool)3', '(bool _Bool)3', '(const)3',
+                     '(int)', '(int)()', '(unsigned int 3)', '1 ? 3 : (float)2']:
+            with self.subTest(expression=expr):
+                source = self.source('cast-unsupported.ppc', 'typedef unsigned char Byte; enum Code { ONE=1 };\n'
+                    'struct Record { int n; };\nstruct Data {} case { int values['+expr+']; };\n')
+                self.analyze(source)
+                self.assertEqual('blocked', self.report()['generalizations'][0]['status'])
+                result = self.analyze(source, extra=['--prepare'], expected=2)
+                self.assertNotIn('Traceback', result.stderr)
+
+    def test_integer_casts_truncated_bounds_still_check_dependencies(self):
+        for declaration in [
+            'struct Data {} case { int values[(unsigned char)RAW+1]; };',
+            'enum { COUNT=(unsigned char)RAW }; typedef int Row[COUNT+1]; struct Data {} case { Row row; };',
+        ]:
+            with self.subTest(declaration=declaration):
+                self.source('cast-views.pph', 'enum { RAW=SIZE };\n'+declaration+'\n')
+                self.source('left.ppc', '#include "cast-views.pph"\n')
+                self.source('right.ppc', '#include "cast-views.pph"\n')
+                project = self.source('cast-views.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+                    dict(file='left.ppc', arguments=['-DSIZE=257']), dict(file='right.ppc', arguments=['-DSIZE=513'])])))
+                self.analyze(extra=['--project', project])
+                group = self.report()['generalizations'][0]
+                self.assertEqual('blocked', group['status'])
+                self.assertIn('differs between views: enumerator RAW', str(group['reasons']))
+                self.analyze(extra=['--project', project, '--prepare'], expected=2)
+
+    def test_integer_casts_macro_context_and_dead_arm(self):
+        source = self.source('cast-macro.ppc', '''enum { COUNT=2, UNUSED=4 };
+#define WIDTH ((unsigned short)COUNT+1)
+typedef int Row[WIDTH];
+struct Data { char label[(bool)COUNT+2]; } case { Row row; int safe[1 ? 3 : (short)(UNUSED/0)]; };
+#define UNUSED 9
+int main(void){struct Data.row x; x.row[2]=7; return sizeof(x.row)!=12 || sizeof(x.label)!=3 || UNUSED!=9 || x.row[2]!=7;}
+''')
+        self.analyze(source, extra=['--prepare'])
+        group = self.report()['generalizations'][0]
+        nodes = {n['name']: n for n in group['type_dependencies']['nodes']}
+        self.assertEqual(4, nodes['enumerator UNUSED']['value'])
+        self.assertEqual(['enumerator COUNT'], nodes['typedef Row']['requires'])
+        run(self.compile_prepared())
+
+    def test_integer_casts_nesting_limit(self):
+        source = self.source('cast-deep.ppc', 'struct Data {} case { int values['+'(int)'*140+'3]; };\n')
+        result = self.analyze(source, extra=['--prepare'], expected=2)
+        self.assertIn('nesting exceeds', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def test_prepare_integer_cast_example_and_build_systems(self):
+        files, header = self.prepare_cast_fixture()
+        before = {p: p.read_bytes() for p in [*files, header]}
+        original = self.root/'cast-original'
+        run(options.compiler, *files, '-o', original)
+        self.assertEqual('integer casts OK\n', run(original).stdout)
+        self.analyze(*files, extra=['--prepare'])
+        self.assertEqual('integer casts OK\n', run(self.compile_prepared()).stdout)
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        (self.root/'casts').rename(self.root/'casts-hidden')
+        self.assertEqual('integer casts OK\n', run(self.compile_prepared('cast-isolated')).stdout)
+        self.analyze(extra=['--project', options.source_dir/'examples/source-close/integer-casts/project.json', '--prepare'])
+        build = self.root/'cast-cmake'
+        run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler))
+        run(options.cmake, '--build', build)
+        self.assertEqual('integer casts OK\n', run(build/'source-close-cast-example').stdout)
+        run('make', '-C', self.output)
+        program = run('make', '-s', '-C', self.output, 'ppc-prepared-print-program').stdout.strip()
+        self.assertEqual('integer casts OK\n', run((self.output/program).resolve()).stdout)
+
     def test_conditional_integer_precedence_types_and_unevaluated_arms(self):
         cases = [
             ('COUNT>1 ? COUNT : 1', 3), ('0 ? 2 : 4', 4),
@@ -329,7 +478,7 @@ int main(void){struct Data.row x; x.row[6]=7; return sizeof(x.row)!=28 || x.row[
                 self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
 
     def test_integer_expression_rejects_unsupported_syntax_and_names(self):
-        for expr in ['sizeof(int)', '(int)3', 'f()', 'COUNT+1', '1 ? : 3', '(1,3)',
+        for expr in ['sizeof(int)', '(Width)3', 'f()', 'COUNT+1', '1 ? : 3', '(1,3)',
                      '1.5+2', "'a'+1", '1++', '2**3', '1+', '()', '((2)', '1=2']:
             with self.subTest(expression=expr):
                 source = self.source('expression-unsupported.ppc', 'int COUNT;\nstruct Data {} case { int values['+expr+']; };\n')
@@ -536,7 +685,7 @@ int main(void){return 0;}
             ('enum { COUNT=0 };', 'COUNT'),
             ('enum { COUNT=-1 };', 'COUNT'),
             ('enum { COUNT=3 };', 'UNKNOWN'),
-            ('enum { COUNT=3 };', '(int)COUNT'),
+            ('enum { COUNT=3 };', '(double)COUNT'),
             ('enum { COUNT=3 };', 'sizeof(COUNT)'),
             ('enum { MIN=-2147483648 };', '-MIN'),
             ('enum { ROWS=2, COLUMNS=2147483647 };', 'ROWS][COLUMNS'),
@@ -679,7 +828,7 @@ struct Data {} case { Node node; };
 
     def test_c_enum_rejects_unsupported_values_and_declarations(self):
         definitions = ['enum Tag { A=1, B='+expr+' };' for expr in [
-            '(int)2', 'sizeof(int)', 'f()', '-1U', '2147483648U',
+            '(double)2', 'sizeof(int)', 'f()', '-1U', '2147483648U',
             '-2147483649', 'UNKNOWN', "'a'", '1.5', '']]
         definitions += ['enum Tag {};', 'enum Tag { MAX=2147483647, NEXT };',
                         'enum Tag { A=1, A=2 };', 'enum Tag { A=1 } object;']
@@ -939,7 +1088,7 @@ typedef struct Data {} case { Payload payload; } Data;
         run(self.compile_prepared())
 
     def test_array_bounds_reject_unsupported_and_incomplete_shapes(self):
-        for bound in ['', '*', '0', '-1', '(int)3', 'COUNT', '(COUNT)', 'sizeof(int)', '1.0',
+        for bound in ['', '*', '0', '-1', '(int*)3', 'COUNT', '(COUNT)', 'sizeof(int)', '1.0',
                       '09', '2147483648', '2][2147483647', 'const 3', 'static 3']:
             with self.subTest(bound=bound):
                 source = self.source('array-bound.ppc', 'int COUNT;\nstruct Data {} case { int values['+bound+']; };\n')
@@ -1356,6 +1505,20 @@ int main(void) {
             with self.subTest(mode=mode):
                 exe = self.compile_prepared('conditionals-'+mode, flags, env)
                 self.assertEqual('conditional expressions OK\n', run(exe).stdout)
+                if mode == 'closed':
+                    report = json.loads(Path(str(exe)+'.closed.json').read_text())
+                    self.assertEqual(['total'], report['selected_families'])
+                    self.assertTrue(report['optimization_applied'])
+
+    def test_prepare_integer_casts_with_llvm_and_static_tables(self):
+        env = self.llvm_environment()
+        files, _ = self.prepare_cast_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        for mode, flags in [('O0', ['--backend=llvm', '-O0']), ('O2', ['--backend=llvm', '-O2']),
+                            ('closed', ['--closed-program', '-O2'])]:
+            with self.subTest(mode=mode):
+                exe = self.compile_prepared('casts-'+mode, flags, env)
+                self.assertEqual('integer casts OK\n', run(exe).stdout)
                 if mode == 'closed':
                     report = json.loads(Path(str(exe)+'.closed.json').read_text())
                     self.assertEqual(['total'], report['selected_families'])

@@ -19,7 +19,7 @@ validate the transformation before publication. Unresolved/opaque views, complex
 types, custom line directives, inline assembly and file/time-sensitive macros
 remain rejected. The existing --closed-program pass can build static handler
 tables from prepared sources; the separate static-state branch is not reused.
-98 integration tests cover analysis, preparation, separate native/LLVM linking,
+107 integration tests cover analysis, preparation, separate native/LLVM linking,
 build systems and input preservation. PPC registration ABI is unchanged.
 
 Source closure now supports ordinary C records and one-name typedef chains in
@@ -110,7 +110,7 @@ division/remainder rules avoid Python arithmetic differences. Signed overflow,
 division by zero and invalid shifts are rejected; nesting is limited to 128.
 Every referenced enumerator remains a graph dependency, including unevaluated
 logical operands and expressions whose final value cancels the dependency.
-Casts, sizeof, comma expressions, calls and non-integer literals
+Unsupported casts, sizeof, comma expressions, calls and non-integer literals
 stay blocked. Existing native sizeof/enum probes independently verify results
 before publication, including a regression that injects a wrong computed bound.
 The expression-arrays example exercises separate native/LLVM O0/O2/closed builds
@@ -132,6 +132,22 @@ Compiler is_const_expr now respects logical short-circuiting, so nested
 conditional tests in unevaluated &&/|| operands are never evaluated while
 recognizing a fixed array bound. test/vla.c covers global/record constant
 arrays and a still-variable conditional bound. The PPC ABI is unchanged.
+
+Source closure supports explicit casts to built-in integer types: signed and
+unsigned char/short/int/long/long long, bool/_Bool, and const/volatile qualifiers.
+Narrowing follows the x86-64 target's modulo/two's-complement conversions;
+boolean conversion normalizes any nonzero integer to one. true/false constants
+are also accepted. Integer promotions precede unary arithmetic, binary usual
+conversions, shifts and conditional-arm conversions, so unsigned char/short
+operands still compute in signed int where required. Casts cannot hide earlier
+signed overflow. Referenced enumerators remain graph dependencies even when
+different inputs narrow to identical bounds. Typedef/enum cast targets, pointer/
+array/function/void/floating targets, _Atomic/restrict and attributes remain
+blocked. The integer-casts example and native/LLVM O0/O2/closed/CMake/Make tests
+cover values, promotions, spelling/qualifiers, graph propagation, macro contexts,
+dead arms, nesting limits, invalid types/arithmetic and output preservation.
+Native probes independently verify results. No compiler source or PPC ABI
+changes are needed for this utility addition.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies

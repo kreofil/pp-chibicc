@@ -388,16 +388,22 @@ def members(kind, values, constants=None):
 
 @dataclass(frozen=True)
 class CInteger:
-    """LP64 int/long value. No host-Python arithmetic escapes C conversions."""
+    """LP64 integer value. One value bit denotes bool, not its object size."""
     value: int
     bits: int = 32
     unsigned: bool = False
 
     def convert(self, bits, unsigned):
+        if bits == 1:
+            return CInteger(int(self.value != 0), 1, True)
         value = self.value % (1 << bits)
         if not unsigned and value >= 1 << (bits-1):
             value -= 1 << bits
         return CInteger(value, bits, unsigned)
+
+    def promote(self):
+        # Every supported char/short/bool value is representable as signed int.
+        return CInteger(self.value) if self.bits < 32 else self
 
     def result(self, value):
         if not self.unsigned and not -(1 << (self.bits-1)) <= value < 1 << (self.bits-1):
@@ -406,6 +412,8 @@ class CInteger:
 
 
 def constant_literal(word):
+    if word in ('true', 'false'):
+        return CInteger(int(word == 'true'), 1, True)
     try:
         parsed = integer_literal(word)
     except ValueError as error:
@@ -430,6 +438,7 @@ def constant_literal(word):
 
 
 def common_integers(left, right):
+    left, right = left.promote(), right.promote()
     bits = max(left.bits, right.bits)
     unsigned = ((left.bits == bits and left.unsigned) or
                 (right.bits == bits and right.unsigned))
@@ -438,16 +447,38 @@ def common_integers(left, right):
 
 class IntegerExpression:
     # Binary operators are left associative; ?: is right associative below ||.
-    # Casts, sizeof, comma/assignment expressions and non-integer literals stay out.
+    # Only built-in integer casts; sizeof, comma/assignment and other types stay out.
     precedence = {'||': 1, '&&': 2, '|': 3, '^': 4, '&': 5,
                   '==': 6, '!=': 6, '<': 7, '<=': 7, '>': 7, '>=': 7,
                   '<<': 8, '>>': 8, '+': 9, '-': 9, '*': 10, '/': 10, '%': 10}
+    cast_words = {'char', 'short', 'int', 'long', 'signed', 'unsigned',
+                  'bool', '_Bool', 'const', 'volatile'}
 
     def __init__(self, tokens, known):
         self.tokens, self.known, self.position, self.references = tokens, known, 0, set()
 
     def peek(self):
         return self.tokens[self.position] if self.position < len(self.tokens) else None
+
+    def cast_type(self):
+        words = []
+        while self.peek() in self.cast_words:
+            words.append(self.peek())
+            self.position += 1
+        if self.peek() != ')':
+            raise AnalysisError('integer cast requires a built-in type without pointer/array declarators')
+        self.position += 1
+        words = [word for word in words if word not in ('const', 'volatile')]
+        if words in (['bool'], ['_Bool']):
+            return 1, True
+        shapes = {('char',): 8, ('short',): 16, ('int', 'short'): 16,
+                  (): 32, ('int',): 32, ('long',): 64, ('int', 'long'): 64,
+                  ('long', 'long'): 64, ('int', 'long', 'long'): 64}
+        shape = tuple(sorted(word for word in words if word not in ('signed', 'unsigned')))
+        signs = words.count('signed')+words.count('unsigned')
+        if not words or signs > 1 or shape not in shapes:
+            raise AnalysisError('unsupported built-in integer cast type: '+' '.join(words))
+        return shapes[shape], 'unsigned' in words
 
     def expression(self, minimum=0, active=True, depth=0):
         if depth > 128:
@@ -457,16 +488,21 @@ class IntegerExpression:
             raise AnalysisError('missing integer expression operand')
         self.position += 1
         if word in ('+', '-', '~', '!'):
-            left = self.expression(11, active, depth+1)
+            left = self.expression(11, active, depth+1).promote()
             if word == '!':
                 left = CInteger(int(not left.value) if active else 0)
             elif active:
                 left = left.result(-left.value if word == '-' else ~left.value if word == '~' else left.value)
         elif word == '(':
-            left = self.expression(0, active, depth+1)
-            if self.peek() != ')':
-                raise AnalysisError('unbalanced or unsupported parenthesized integer expression')
-            self.position += 1
+            if self.peek() in self.cast_words:
+                bits, unsigned = self.cast_type()
+                left = self.expression(11, active, depth+1)
+                left = left.convert(bits, unsigned) if active else CInteger(0, bits, unsigned)
+            else:
+                left = self.expression(0, active, depth+1)
+                if self.peek() != ')':
+                    raise AnalysisError('unbalanced or unsupported parenthesized integer expression')
+                self.position += 1
         elif word in self.known:
             value = self.known[word]
             if value is None:
@@ -503,6 +539,7 @@ class IntegerExpression:
             value = left.value and right.value if op == '&&' else left.value or right.value
             return CInteger(int(bool(value)) if active else 0)
         if op in ('<<', '>>'):
+            left, right = left.promote(), right.promote()
             if not active:
                 return left.result(0)
             if not 0 <= right.value < left.bits:
