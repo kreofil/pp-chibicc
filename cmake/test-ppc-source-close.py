@@ -148,6 +148,102 @@ int from_extra(void) {
                  for name in ('main.ppc', 'extra.ppc', 'types.pph')}
         return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
 
+    def prepare_pointer_fixture(self):
+        example = options.source_dir/'examples/source-close/nullptr'
+        paths = {name: self.source('nullptr/'+name, (example/name).read_text())
+                 for name in ('main.ppc', 'extra.ppc', 'types.pph')}
+        return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
+
+    def test_prepare_nullptr_sources_moves_and_build_systems(self):
+        files, header = self.prepare_pointer_fixture()
+        before = {p: p.read_bytes() for p in [*files, header]}
+        original = self.root/'pointer-original'
+        run(options.compiler, *files, '-o', original)
+        self.assertEqual('nullptr source closure OK\n', run(original).stdout)
+        self.analyze(*files, extra=['--prepare'])
+        report = self.report()
+        group = report['generalizations'][0]
+        self.assertEqual('nullptr', group['kind'])
+        self.assertEqual(['void', 'rect', 'box', 'trian', 'number', 'raw'],
+                         [item['name'] for item in group['proposed_indices']])
+        generated = self.output/report['preparation']['type_headers']['Figure']
+        self.assertIn(' nullptr {', generated.read_text())
+        self.assertIn('} const;', generated.read_text())
+        self.assertIn('Triangle * trian;', generated.read_text())
+        nodes = {n['name'] for n in group['type_dependencies']['nodes']}
+        self.assertTrue({'typedef Rectangle', 'typedef Triangle'} <= nodes)
+        for item in report['preparation']['files']:
+            copied = self.output/item['prepared_file']
+            if item['original'] == str(header):
+                self.assertIn('//| typedef struct Figure', copied.read_text())
+            if item['original'] == str(files[1]):
+                self.assertIn('//| FigureAlias +', copied.read_text())
+        self.assertEqual({'definition', 'extension'}, {m['kind'] for m in self.mapping()['preparation']['moves']})
+        self.assertEqual('nullptr source closure OK\n', run(self.compile_prepared()).stdout)
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        other = self.root/'pointer-reanalysis'
+        run(sys.executable, self.tool, '--project', self.output/'prepared-project.json', '--out', other)
+        self.assertEqual(1, json.loads((other/'report.json').read_text())['summary']['already-closed'])
+        (self.root/'nullptr').rename(self.root/'nullptr-hidden')
+        self.assertEqual('nullptr source closure OK\n', run(self.compile_prepared('pointer-isolated')).stdout)
+        self.analyze(extra=['--project', options.source_dir/'examples/source-close/nullptr/project.json', '--prepare'])
+        build = self.root/'pointer-cmake'
+        run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler))
+        run(options.cmake, '--build', build)
+        self.assertEqual('nullptr source closure OK\n', run(build/'source-close-nullptr-example').stdout)
+        run('make', '-C', self.output)
+        program = run('make', '-s', '-C', self.output, 'ppc-prepared-print-program').stdout.strip()
+        self.assertEqual('nullptr source closure OK\n', run((self.output/program).resolve()).stdout)
+
+    def test_prepare_nullptr_empty_common_fields_and_mixed_forms(self):
+        source = self.source('pointer-mixed.ppc', '''typedef struct Meta { int value; } Meta;
+typedef struct Handle { Meta info; } nullptr {} Handle;
+typedef Handle Alias;
+Alias + { const int *number, *other; int **indirect; void *raw; };
+struct Empty {} nullptr {};
+struct Closed {} nullptr {} const;
+struct Choice {} enum { one };
+struct Data {} case { void tag; };
+int main(void) {
+ int number=7; Handle.number h={{2}, &number}; Handle array[2]={h};
+ Handle.void zero={{3}, nullptr}; array[1]=zero;
+ struct Empty empty=nullptr;
+ return *(int *)array[0].void!=7 || array[1].void!=nullptr || empty.void!=nullptr ||
+   sizeof(Handle)!=sizeof(Handle.raw) || get_spec_size(Handle)!=5;
+}
+''')
+        original = self.root/'pointer-mixed-original'
+        run(options.compiler, source, '-o', original)
+        run(original)
+        self.analyze(source, extra=['--prepare'])
+        self.assertEqual({'candidate': 4, 'already-closed': 1, 'blocked': 0}, self.report()['summary'])
+        group = next(g for g in self.report()['generalizations'] if g['name'] == 'Handle')
+        self.assertIn('typedef Meta', group['type_dependencies']['roots'])
+        run(self.compile_prepared())
+        copied = self.output/self.report()['preparation']['units'][0]['file']
+        probe = self.source('pointer-constant-probe.c', copied.read_text()+'''
+static void closed_pointer_constants(void) {
+ switch(0) {case 0: case (get_spec_size(Handle)==5):;}
+ switch(0) {case 0: case (get_subtype_index(Handle.raw)==4):;}
+ switch(0) {case 0: case (get_spec_size(struct Empty)==1):;}
+}
+''')
+        run(options.compiler, '-I'+str(self.output), '-S', probe, '-o', self.root/'pointer-constant-probe.s')
+
+    def test_nullptr_extension_type_must_be_visible_before_closure(self):
+        self.source('pointer-early.pph', 'struct Handle {} nullptr { int *number; };\n')
+        main = self.source('pointer-main.ppc', '#include "pointer-early.pph"\nint main(void){return 0;}\n')
+        extra = self.source('pointer-extra.ppc', '#include "pointer-early.pph"\n'
+            'typedef struct Later { int value; } Later;\nstruct Handle + { Later *later; };\n')
+        run(options.compiler, main, extra, '-o', self.root/'pointer-late-original')
+        self.analyze(main, extra)
+        group = self.report()['generalizations'][0]
+        self.assertEqual('blocked', group['status'])
+        self.assertIn('closure definition', str(group['reasons']))
+        self.assertIn('typedef Later', str(group['reasons']))
+        self.analyze(main, extra, extra=['--prepare'], expected=2)
+
     def test_integer_casts_values_promotions_and_precedence(self):
         cases = [
             ('(unsigned char)257+1', 2), ('(signed char)255+3', 2), ('(char)255+3', 2),
@@ -1523,6 +1619,25 @@ int main(void) {
                     report = json.loads(Path(str(exe)+'.closed.json').read_text())
                     self.assertEqual(['total'], report['selected_families'])
                     self.assertTrue(report['optimization_applied'])
+
+    def test_prepare_nullptr_with_llvm_and_static_tables(self):
+        env = self.llvm_environment()
+        files, _ = self.prepare_pointer_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        for mode, flags in [('O0', ['--backend=llvm', '-O0']), ('O2', ['--backend=llvm', '-O2']),
+                            ('closed', ['--closed-program', '-O2'])]:
+            with self.subTest(mode=mode):
+                exe = self.compile_prepared('pointer-'+mode, flags, env)
+                self.assertEqual('nullptr source closure OK\n', run(exe).stdout)
+                if mode == 'closed':
+                    report = json.loads(Path(str(exe)+'.closed.json').read_text())
+                    self.assertEqual(['value'], report['selected_families'])
+                    self.assertTrue(report['optimization_applied'])
+        build = self.root/'pointer-closed-cmake'
+        run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler),
+            '-DPPC_PREPARED_CLOSED=ON', env=env)
+        run(options.cmake, '--build', build, env=env)
+        self.assertEqual('nullptr source closure OK\n', run(build/'program').stdout)
 
     def test_prepare_static_tables_with_existing_llvm_pass(self):
         env = self.llvm_environment()

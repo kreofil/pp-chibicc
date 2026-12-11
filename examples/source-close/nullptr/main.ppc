@@ -1,0 +1,19 @@
+#include "types.pph"
+int puts(const char *);
+
+int main(void) {
+  Rectangle rectangle = {3, 10};
+  Figure.rect rect = {2, &rectangle};
+  Figure.box box = {5, &rectangle};
+  Figure.void zero = {7, nullptr};
+  Figure figures[4] = {rect, box, zero};
+  if (value<&figures[0]>() != 15 || value<&figures[1]>() != 8 ||
+      value<&figures[2]>() != 7 || value<&figures[3]>() != 0) return 1;
+  figures[0] = zero;
+  figures[1] = rect;
+  if (value<&figures[0]>() != 7 || value<&figures[1]>() != 15) return 2;
+  if (sizeof(Figure) != sizeof(Figure.rect) || sizeof(Figure) != sizeof(Figure.void)) return 3;
+  if (get_spec_size(Figure) != 6 || from_extra() != 58) return 4;
+  puts("nullptr source closure OK");
+  return 0;
+}

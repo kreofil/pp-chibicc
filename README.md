@@ -23,10 +23,13 @@ including optimized code, arrays, records and polymorphic handlers.
 ## Building the compiler
 
 The independent [PPC source closure utility](docs/ppc-source-close-ru.md)
-accepts source lists or a JSON project and reports enum/case closure candidates.
+accepts source lists or a JSON project and reports enum/case/nullptr closure candidates.
 With `--prepare` it generates and validates a separate project with closed type
 headers, commented original declarations, source maps and CMake/Make builds.
 Original files and translation-unit boundaries are preserved.
+The [nullptr example](examples/source-close/nullptr) collects pointer
+specializations from separate units into a const generalization and preserves
+arrays, assignments and polymorphic calls in the copied project.
 Ordinary C records and typedef dependencies are checked across units before
 closing types; see the [named-type example](examples/source-close/named-types).
 [Fixed arrays](examples/source-close/fixed-arrays) support literal and

@@ -6,12 +6,12 @@ This snapshot starts a Procedural-Parametric C experiment on top of
 The independent tools/ppc-close-src analyzer accepts explicit .c/.ppc units or
 a ppchibicc.source-project.v1 JSON description with per-unit working directories
 and compiler arguments. It uses existing -E/-M preprocessing, keeps translation
-units separate, indexes enum/case definitions and extensions, and reports source
+units separate, indexes enum/case/nullptr definitions and extensions, and reports source
 origins, candidate/closed/blocked states and proposed coordinates. Macro/ambiguous
 origins and unsupported C type dependencies remain blocked. Reports, per-unit .i
 snapshots and a source map are emitted atomically; input sources/build files
 are not rewritten. Optional --prepare generates a flat, separate project for
-supported enum/case declarations: guarded const headers at the original
+supported enum/case/nullptr declarations: guarded const headers at the original
 definition sites, preserved typedefs, commented moved definitions/extensions,
 per-unit copied dependencies/flags, a reusable JSON manifest and CMake/Make
 builds. Whole preprocessed token comparison and per-unit native compilation
@@ -19,7 +19,7 @@ validate the transformation before publication. Unresolved/opaque views, complex
 types, custom line directives, inline assembly and file/time-sensitive macros
 remain rejected. The existing --closed-program pass can build static handler
 tables from prepared sources; the separate static-state branch is not reused.
-107 integration tests cover analysis, preparation, separate native/LLVM linking,
+111 integration tests cover analysis, preparation, separate native/LLVM linking,
 build systems and input preservation. PPC registration ABI is unchanged.
 
 Source closure now supports ordinary C records and one-name typedef chains in
@@ -148,6 +148,20 @@ cover values, promotions, spelling/qualifiers, graph propagation, macro contexts
 dead arms, nesting limits, invalid types/arithmetic and output preservation.
 Native probes independently verify results. No compiler source or PPC ABI
 changes are needed for this utility addition.
+
+Source preparation now closes struct nullptr generalizations using the existing
+enum/case move-and-copy pipeline. Pointer specializations collected across
+translation units, including extensions through typedef aliases, are emitted in
+one guarded const header at original definition sites; old declarations remain
+comments and aliases retain their scope. Common fields, empty/open/closed types,
+implicit void specialization, pointer payloads and handler bodies keep their
+existing representation. Existing C-type visibility/dependency rules apply to
+common fields and pointees. The nullptr multi-file example exercises arrays,
+assignments, null values and polymorphic dispatch before/after transformation.
+Four integration tests cover source maps/comments and preservation, isolation,
+mixed forms/common fields/empty types, constant indices, unavailable extension
+types, CMake/Make, native/LLVM O0/O2 and the existing closed-handler pass. The
+constant-expression evaluator, compiler source and PPC ABI are unchanged.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies

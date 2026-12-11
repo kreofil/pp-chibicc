@@ -20,6 +20,7 @@ REPORT_SCHEMA = 'ppchibicc.source-analysis.v1'
 MAP_SCHEMA = 'ppchibicc.source-map.v1'
 OWNER_SCHEMA = 'ppchibicc.source-analysis-output.v1'
 KINDS = {'case', 'enum', 'nullptr', 'union'}
+CLOSABLE_KINDS = {'case', 'enum', 'nullptr'}
 PRIMITIVES = {'void', 'bool', '_Bool', 'char', 'short', 'int', 'long',
               'signed', 'unsigned', 'float', 'double'}
 QUALIFIERS = {'const', 'volatile', 'restrict', '_Atomic'}
@@ -1119,14 +1120,14 @@ def analyze(observations, type_indexes):
     for group in groups.values():
         defs, exts = group.pop('definitions'), group.pop('extensions')
         reasons, errors, locations, parsed_members = [], [], [], []
-        if group['kind'] not in ('enum', 'case'):
-            reasons.append('this stage supports enum and case only')
+        if group['kind'] not in CLOSABLE_KINDS:
+            reasons.append('this stage supports enum, case and nullptr only')
         if len({d.kind for _, d in defs}) != 1:
             errors.append('generalization forms disagree')
         if len({tuple(d.common) for _, d in defs}) != 1:
             reasons.append('common-field spellings differ; semantic compatibility is not established')
         default, alternatives, closed_views, unit_names, zero_views = None, {}, [], {}, []
-        complete = group['kind'] in ('enum', 'case')
+        complete = group['kind'] in CLOSABLE_KINDS
         ordered = defs+exts
         # Unit order and token position reflect the supplied preprocessing view.
         unit_order = list(dict.fromkeys(unit for unit, _, _ in observations))
@@ -1146,7 +1147,7 @@ def analyze(observations, type_indexes):
             if len(zero_items) > 1 or (zero_items and parsed[0] is not zero_items[0]):
                 errors.append('default must be the single first zero alternative')
             common = []
-            if declaration.common and group['kind'] in ('enum', 'case'):
+            if declaration.common and group['kind'] in CLOSABLE_KINDS:
                 common, issues = members('case', declaration.common, constants)
                 reasons.extend(issues)
             parsed_members.append((unit, declaration, common+parsed))
@@ -1454,7 +1455,7 @@ def prepare(compiler, target, output, units, files, groups, diagnostics, artifac
     blocked = [g['name'] for g in groups if g['status'] == 'blocked']
     if blocked or any(d['severity'] == 'error' for d in diagnostics):
         details = ['  '+g['name']+': '+'; '.join(g['reasons']) for g in groups if g['status'] == 'blocked']
-        raise AnalysisError('preparation requires resolved enum/case declarations; review analysis: '+
+        raise AnalysisError('preparation requires resolved enum/case/nullptr declarations; review analysis: '+
                             ', '.join(blocked)+('\n'+'\n'.join(details) if details else ''))
     selected = [g for g in groups if g['status'] == 'candidate']
     canonical, headers = {}, {}
@@ -1653,7 +1654,7 @@ def main():
     parser.add_argument('--project', type=Path)
     parser.add_argument('--out', type=Path)
     parser.add_argument('--compiler')
-    parser.add_argument('--prepare', action='store_true', help='emit and validate a separate project for supported enum/case types')
+    parser.add_argument('--prepare', action='store_true', help='emit and validate a separate project for supported enum/case/nullptr types')
     parser.add_argument('-I', dest='include', action='append', default=[])
     parser.add_argument('-D', dest='define', action='append', default=[])
     parser.add_argument('-U', dest='undefine', action='append', default=[])
