@@ -118,6 +118,161 @@ int from_extra(void) {
                  for name in ('main.ppc', 'extra.ppc', 'types.pph')}
         return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
 
+    def prepare_enum_fixture(self):
+        example = options.source_dir/'examples/source-close/c-enums'
+        paths = {name: self.source('c-enums/'+name, (example/name).read_text())
+                 for name in ('main.ppc', 'extra.ppc', 'types.pph')}
+        return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
+
+    def test_prepare_c_enums_graph_values_and_isolation(self):
+        files, header = self.prepare_enum_fixture()
+        before = {path: path.read_bytes() for path in [*files, header]}
+        original = self.root/'enum-original'
+        run(options.compiler, *files, '-o', original)
+        self.assertEqual('C enums OK\n', run(original).stdout)
+        self.analyze(*files, extra=['--prepare'])
+        nodes = {node['name']: node for node in self.report()['generalizations'][0]['type_dependencies']['nodes']}
+        values = {entry['name']: entry['value'] for entry in nodes['enum TokenKind']['enum_values']}
+        self.assertEqual(dict(TOKEN_END=0, TOKEN_INTEGER=10, TOKEN_INTEGER_ALIAS=10, TOKEN_NAME=11, TOKEN_ERROR=-1), values)
+        self.assertEqual(10, nodes['enumerator BASE_TOKEN']['value'])
+        self.assertEqual(['enumerator BASE_TOKEN'], nodes['enumerator TOKEN_INTEGER']['requires'])
+        self.assertEqual(['enumerator TOKEN_INTEGER_ALIAS'], nodes['enumerator TOKEN_NAME']['requires'])
+        self.assertTrue(all(len(unit['enum_value_checks']) == 9 for unit in self.report()['preparation']['units']))
+        self.assertTrue(all(unit['array_bound_checks'] for unit in self.report()['preparation']['units']))
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        self.assertEqual(run(original).stdout, run(self.compile_prepared('enum-native')).stdout)
+        other = self.root/'enum-analysis'
+        run(sys.executable, self.tool, '--project', self.output/'prepared-project.json', '--out', other)
+        self.assertEqual(1, json.loads((other/'report.json').read_text())['summary']['already-closed'])
+        (self.root/'c-enums').rename(self.root/'c-enums-hidden')
+        self.assertEqual('C enums OK\n', run(self.compile_prepared('enum-isolated')).stdout)
+
+    def test_c_enum_literals_aliases_and_signed_int_boundaries(self):
+        source = self.source('enum-literals.ppc', '''enum Values {
+ ZERO, ONE, NEG=-5, NEG_NEXT, ALIAS=ONE, NEXT,
+ HEX=0x10u, OCT=020L, BIN=0b11ULL, PAREN=(+(7)), NEG_ALIAS=-(NEG),
+ MIN=-2147483648, MIN_NEXT, MAX=2147483647, RESET=0,
+};
+typedef enum Values Values;
+typedef Values Pair[2];
+typedef enum { FRESH, SAME=FRESH, LAST } Status;
+struct Data { Status status; } case { Pair values; enum Values direct; };
+int main(void) {
+ struct Data.values x; x.status=LAST; x.values[0]=MAX; x.values[1]=MIN;
+ return x.values[0]!=2147483647 || x.values[1]!=(-2147483648) || x.status!=1;
+}
+''')
+        self.analyze(source, extra=['--prepare'])
+        run(self.compile_prepared())
+        graph = self.report()['generalizations'][0]['type_dependencies']
+        values = {n['name'][11:]: n['value'] for n in graph['nodes'] if n['kind'] == 'enumerator'}
+        self.assertEqual(-4, values['NEG_NEXT'])
+        self.assertEqual(2, values['NEXT'])
+        self.assertEqual(5, values['NEG_ALIAS'])
+        self.assertEqual(-2147483648, values['MIN'])
+        self.assertEqual(-2147483647, values['MIN_NEXT'])
+        self.assertEqual(16, values['OCT'])
+        self.assertEqual(3, values['BIN'])
+
+    def test_c_enum_dependencies_from_earlier_anonymous_enum(self):
+        source = self.source('enum-chain.ppc', '''enum { BASE=7, STEP };
+enum Code { FIRST=BASE, NEXT, LAST=STEP };
+struct Data {} case { enum Code code; };
+int main(void){struct Data.code x; x.code=NEXT; return x.code!=8 || LAST!=8;}
+''')
+        self.analyze(source, extra=['--prepare'])
+        run(self.compile_prepared())
+        nodes = {n['name']: n for n in self.report()['generalizations'][0]['type_dependencies']['nodes']}
+        self.assertEqual(['enumerator BASE'], nodes['enumerator FIRST']['requires'])
+        self.assertEqual(['enumerator STEP'], nodes['enumerator LAST']['requires'])
+        self.assertEqual(8, nodes['enumerator LAST']['value'])
+
+    def test_c_enum_external_value_mismatch_propagates_through_recursive_record(self):
+        self.source('enum-views.pph', '''enum { BASE=FIRST_CODE };
+typedef enum Kind { FIRST=BASE, NEXT } Kind;
+typedef struct Node Node;
+struct Node { Kind kind; Node *next; };
+struct Data {} case { Node node; };
+''')
+        self.source('left.ppc', '#include "enum-views.pph"\nint main(void){return 0;}\n')
+        self.source('right.ppc', '#include "enum-views.pph"\n')
+        project = self.source('enum-views.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+            dict(file='left.ppc', arguments=['-DFIRST_CODE=5']), dict(file='right.ppc', arguments=['-DFIRST_CODE=6'])])))
+        self.analyze(extra=['--project', project])
+        group = self.report()['generalizations'][0]
+        self.assertEqual('blocked', group['status'])
+        self.assertIn('differs between views: struct Node', str(group['reasons']))
+        self.assertIn('differs between views: enumerator BASE', str(group['reasons']))
+        entry = next(n for n in group['type_dependencies']['nodes'] if n['name'] == 'enumerator FIRST')
+        self.assertEqual(5, entry['value'])
+        self.assertEqual({5, 6}, {view['value'] for view in entry['views']})
+        self.assertEqual(2, len(group['type_dependencies']['recursive_groups']))
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        self.analyze(extra=['--project', project, '--prepare'], expected=2)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+        data = json.loads(project.read_text())
+        data['units'][1]['arguments'] = ['-DFIRST_CODE=5']
+        project.write_text(json.dumps(data))
+        self.analyze(extra=['--project', project, '--prepare'])
+        run(self.compile_prepared())
+
+    def test_c_enum_extension_dependency_must_precede_closure(self):
+        self.source('enum-early.pph', 'struct Data {} case { int value; };\n')
+        main = self.source('enum-main.ppc', '#include "enum-early.pph"\nint main(void){return 0;}\n')
+        extra = self.source('enum-extra.ppc', '#include "enum-early.pph"\nenum Late { LATE=3 };\nstruct Data + { enum Late code; };\n')
+        run(options.compiler, main, extra, '-o', self.root/'enum-late-original')
+        self.analyze(main, extra)
+        group = self.report()['generalizations'][0]
+        self.assertEqual('blocked', group['status'])
+        self.assertIn('closure definition', str(group['reasons']))
+        self.assertIn('enum Late', str(group['reasons']))
+        self.analyze(main, extra, extra=['--prepare'], expected=2)
+
+    def test_c_enum_rejects_unsupported_values_and_declarations(self):
+        definitions = ['enum Tag { A=1, B='+expr+' };' for expr in [
+            '1 << 2', 'A+1', 'sizeof(int)', '+ -1', 'f()', '-1U', '2147483648U',
+            '-2147483649', 'UNKNOWN', "'a'", '1.5', '']]
+        definitions += ['enum Tag {};', 'enum Tag { MAX=2147483647, NEXT };',
+                        'enum Tag { A=1, A=2 };', 'enum Tag { A=1 } object;']
+        for definition in definitions:
+            with self.subTest(definition=definition):
+                source = self.source('enum-unsupported.ppc', definition+'\nstruct Data {} case { enum Tag code; };\n')
+                self.analyze(source)
+                self.assertEqual('blocked', self.report()['generalizations'][0]['status'])
+                self.analyze(source, extra=['--prepare'], expected=2)
+
+    def test_c_enum_names_in_array_bounds_remain_explicitly_blocked(self):
+        for declaration in ['struct Data {} case { int values[COUNT]; };',
+                            'typedef int Row[COUNT]; struct Data {} case { Row values; };']:
+            with self.subTest(declaration=declaration):
+                source = self.source('enum-array-bound.ppc', 'enum { COUNT=3 };\n'+declaration+'\n')
+                self.analyze(source)
+                group = self.report()['generalizations'][0]
+                self.assertEqual('blocked', group['status'])
+                self.assertIn('array bound needs a positive integer literal', str(group['reasons']))
+
+    def test_c_enum_value_probe_uses_original_binding_before_late_macro(self):
+        source = self.source('enum-macro.ppc', '''enum Color { RED=1, GREEN };
+#define RED 99
+struct Data {} case { enum Color color; };
+int main(void){struct Data.color x; x.color=GREEN; return x.color!=2 || RED!=99;}
+''')
+        self.analyze(source, extra=['--prepare'])
+        self.assertIn('(RED) == (1)', self.report()['preparation']['units'][0]['enum_value_checks'])
+        run(self.compile_prepared())
+
+    def test_large_c_enum_implicit_chain(self):
+        count = 1100
+        source = self.source('large-enum.ppc', 'enum Code { '+', '.join('CODE'+str(i) for i in range(count))+' };\n'
+            'struct Data {} case { enum Code code; };\nint main(void){struct Data.code x; x.code=CODE1099; return x.code!=1099;}\n')
+        self.analyze(source, extra=['--prepare'])
+        nodes = self.report()['generalizations'][0]['type_dependencies']['nodes']
+        self.assertEqual(count, sum(n['kind'] == 'enumerator' for n in nodes))
+        self.assertEqual(count, len(self.report()['preparation']['units'][0]['enum_value_checks']))
+        self.assertLess((self.output/'report.json').stat().st_size, 4_000_000)
+        run(self.compile_prepared())
+
     def test_prepare_recursive_graph_and_isolation(self):
         files, header = self.prepare_recursive_fixture()
         before = {path: path.read_bytes() for path in [*files, header]}
@@ -454,7 +609,7 @@ int main(void){ struct Point p = {3}; struct Value.pointer v; v.pointer = &p; re
             ('struct Callback { int (*f)(void); };', 'struct Callback', 'unsupported case declarator'),
             ('struct Payload { int x; } __attribute__((packed));', 'struct Payload', 'attributes'),
             ('_Alignas(32) struct Payload { int x; };', 'struct Payload', 'prefix/attributes'),
-            ('enum Tag { first, second };', 'enum Tag', 'ordinary enum'),
+            ('enum Tag { first = 1 << 2, second };', 'enum Tag', 'unsupported enum initializer'),
             ('void f(void) { typedef int Local; }', 'Local', 'not complete/visible'),
             ('typedef struct Other {} enum { one } Other;', 'Other', 'dependencies on PPC types'),
         ]:
@@ -559,13 +714,14 @@ int main(void) {
         run(self.compile_prepared())
 
     def test_prepare_forced_include(self):
-        self.source('forced.pph', 'typedef struct Forced { int data[3]; } enum { first } Forced;\n')
-        self.source('forced.ppc', 'Forced + { second }; int main(void){Forced.first f; f.data[2]=3; return get_spec_size(Forced)!=3 || f.data[2]!=3;}\n')
+        self.source('forced.pph', 'typedef enum { FIRST_CODE=5, NEXT_CODE } Code;\ntypedef struct Forced { Code code; int data[3]; } enum { first } Forced;\n')
+        self.source('forced.ppc', 'Forced + { second }; int main(void){Forced.first f; f.code=NEXT_CODE; f.data[2]=3; return get_spec_size(Forced)!=3 || f.data[2]!=3 || f.code!=6;}\n')
         project = self.source('forced.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
             dict(file='forced.ppc', arguments=['-include', 'forced.pph'])])))
         self.analyze(extra=['--project', project, '--prepare'])
         run(self.compile_prepared())
         self.assertTrue(self.report()['preparation']['units'][0]['array_bound_checks'])
+        self.assertEqual(2, len(self.report()['preparation']['units'][0]['enum_value_checks']))
 
     def test_prepare_crlf_multiline_and_nested_comments(self):
         source = self.source('comments.ppc', '')
@@ -697,6 +853,20 @@ int main(void) {
                 if mode == 'closed':
                     report = json.loads(Path(str(exe)+'.closed.json').read_text())
                     self.assertEqual(['measure'], report['selected_families'])
+                    self.assertTrue(report['optimization_applied'])
+
+    def test_prepare_c_enums_with_llvm_and_static_tables(self):
+        env = self.llvm_environment()
+        files, _ = self.prepare_enum_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        for mode, flags in [('O0', ['--backend=llvm', '-O0']), ('O2', ['--backend=llvm', '-O2']),
+                            ('closed', ['--closed-program', '-O2'])]:
+            with self.subTest(mode=mode):
+                exe = self.compile_prepared('c-enums-'+mode, flags, env)
+                self.assertEqual('C enums OK\n', run(exe).stdout)
+                if mode == 'closed':
+                    report = json.loads(Path(str(exe)+'.closed.json').read_text())
+                    self.assertEqual(['code'], report['selected_families'])
                     self.assertTrue(report['optimization_applied'])
 
     def test_prepare_static_tables_with_existing_llvm_pass(self):

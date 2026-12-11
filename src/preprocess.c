@@ -639,6 +639,7 @@ static bool expand_macro(Token **rest, Token *tok) {
   // Built-in dynamic macro application such as __LINE__
   if (m->handler) {
     *rest = m->handler(tok);
+    (*rest)->origin = tok;
     (*rest)->next = tok->next;
     return true;
   }
@@ -858,6 +859,12 @@ static Token *preprocess2(Token *tok) {
   Token *cur = &head;
 
   while (tok->kind != TK_EOF) {
+    // A macro invocation disappears from the output token list. Preserve its
+    // logical location before later #line directives change the file state.
+    if (!tok->origin) {
+      tok->line_delta = tok->file->line_delta;
+      tok->filename = tok->file->display_name;
+    }
     // If it is a macro, expand it.
     if (expand_macro(&tok, tok))
       continue;

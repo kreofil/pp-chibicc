@@ -19,7 +19,7 @@ validate the transformation before publication. Unresolved/opaque views, complex
 types, custom line directives, inline assembly and file/time-sensitive macros
 remain rejected. The existing --closed-program pass can build static handler
 tables from prepared sources; the separate static-state branch is not reused.
-58 integration tests cover analysis, preparation, separate native/LLVM linking,
+68 integration tests cover analysis, preparation, separate native/LLVM linking,
 build systems and input preservation. PPC registration ABI is unchanged.
 
 Source closure now supports ordinary C records and one-name typedef chains in
@@ -29,7 +29,7 @@ checks original bindings and availability before every closed-definition site;
 transitive preprocessed fingerprints must agree across modules. Dependencies
 and per-view hashes/coordinates are included in reports. C definitions are
 not relocated. Late/unavailable types, differing dependencies, by-value cycles,
-incomplete/PPC dependencies, ordinary enums and complex
+incomplete/PPC dependencies, unsupported enum initializers and complex
 field/declarator/attribute forms remain blocked. A named-types multi-file example
 and native/LLVM O0/O2/closed tests exercise nested records, aliases, common/zero
 payloads, input preservation and unavailable/conflicting dependencies. Compiler
@@ -65,6 +65,28 @@ by-value cycles even inside pointer-linked components, external-type mismatches,
 source isolation, reanalysis, a 1100-node pointer ring and LLVM O0/O2/closed mode.
 The recursive-types multi-file example and CMake/Make instructions are included.
 Compiler source and the PPC ABI remain unchanged by this utility addition.
+
+Source closure accepts ordinary C enums with named or typedef-anonymous types,
+their aliases, common/case fields and literal-sized arrays. Supported values use
+implicit numbering, numeric integer literals or earlier enumerators, optionally
+parenthesized with one unary sign, within signed 32-bit int. Negative unsigned
+literals and general C expressions remain blocked. The graph includes enum
+types and enumerator-value nodes, tracking external and implicit dependencies
+through records and recursive components. Reports retain enum_values, per-view
+values and enum_value_checks. Temporary native probes verify values without
+executing user code or replaying forced headers/macros. Enum identifiers in array
+bounds remain a later step. The c-enums multi-file example runs natively, in
+LLVM O0/O2 and closed mode; checks include cross-unit value mismatches, int
+boundaries, late macros, isolation, forced headers and a 1100-enumerator chain.
+
+Native macro debug locations now use the invocation token's captured #line
+mapping rather than applying the current file delta to a macro definition line.
+Dynamic builtins retain an origin link; preprocessing snapshots invocation
+locations before expansion. Native gen_expr/gen_stmt share emit_loc, preserving
+token spelling/source pointers for diagnostics. This fixes negative .loc lines
+in prepared copies after line remapping; test/line.c covers object, nested,
+function-like and __LINE__ macros with decreasing line numbers. Runtime macro
+values and the PPC ABI are unchanged.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies

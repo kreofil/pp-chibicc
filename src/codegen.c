@@ -23,6 +23,18 @@ static void println(char *fmt, ...) {
   fprintf(output_file, "\n");
 }
 
+static void emit_loc(Token *tok) {
+  if (tok->origin) {
+    // Invocation tokens are removed before final line adjustment; combine
+    // their physical line with the mapping saved at expansion time.
+    while (tok->origin)
+      tok = tok->origin;
+    println("  .loc %d %d", tok->file->file_no, tok->line_no + tok->line_delta);
+  } else {
+    println("  .loc %d %d", tok->file->file_no, tok->line_no);
+  }
+}
+
 static int count(void) {
   static int i = 1;
   return i++;
@@ -865,7 +877,7 @@ static void store_bitfield(Member *mem) {
 
 // Generate code for a given node.
 static void gen_expr(Node *node) {
-  println("  .loc %d %d", node->tok->file->file_no, node->tok->line_no);
+  emit_loc(node->tok);
 
   switch (node->kind) {
   case ND_NULL_EXPR:
@@ -1336,7 +1348,7 @@ static void gen_expr(Node *node) {
 }
 
 static void gen_stmt(Node *node) {
-  println("  .loc %d %d", node->tok->file->file_no, node->tok->line_no);
+  emit_loc(node->tok);
 
   switch (node->kind) {
   case ND_IF: {

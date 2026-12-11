@@ -27,6 +27,17 @@ int main() {
 #endif
 #endif
 
+#define LOCATION_VALUE 99
+#define LOCATION_ALIAS LOCATION_VALUE
+#define LOCATION_CALL(x) ((x) + LOCATION_ALIAS)
+#line 4 "macro-low"
+  ASSERT(99, LOCATION_VALUE);
+  ASSERT(100, LOCATION_CALL(1));
+  ASSERT(6, __LINE__);
+#line 1 "macro-again"
+  int macro_line = __LINE__;
+  ASSERT(1, macro_line);
+
   printf("OK\n");
   return 0;
 }

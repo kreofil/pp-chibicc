@@ -33,6 +33,8 @@ closing types; see the [named-type example](examples/source-close/named-types).
 bounds and compiler-checked extents during preparation.
 [Recursive C records](examples/source-close/recursive-types) support pointer
 links with finite object layouts and cross-unit dependency checks.
+[C enumerations](examples/source-close/c-enums) include checked enumerator values
+and dependencies on earlier enumerations.
 
 The project uses an out-of-source CMake build. Compiler sources stay in `src`,
 intermediate results are written to `build`, and the successful user-facing

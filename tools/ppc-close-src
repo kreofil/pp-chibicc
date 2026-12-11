@@ -292,6 +292,16 @@ def identifier(value):
     return bool(re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', value)) and value not in KEYWORDS
 
 
+def integer_literal(word):
+    match = re.fullmatch(r'(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)'
+                         r'([uU](?:[lL]|ll|LL)?|(?:[lL]|ll|LL)[uU]?)?', word)
+    if match is None:
+        return None
+    digits, suffix = match[1], match[2] or ''
+    base = 16 if digits.lower().startswith('0x') else 2 if digits.lower().startswith('0b') else 8 if digits.startswith('0') else 10
+    return int(digits, base), suffix
+
+
 def fixed_array_bounds(suffix):
     """Accept literal fixed bounds without evaluating C expressions in Python."""
     bounds, issues, i, count = [], [], 0, 1
@@ -305,15 +315,11 @@ def fixed_array_bounds(suffix):
         literal = expression
         while len(literal) >= 3 and literal[0] == '(' and literal[-1] == ')':
             literal = literal[1:-1]
-        match = re.fullmatch(r'(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)'
-                             r'(?:[uU](?:[lL]|ll|LL)?|(?:[lL]|ll|LL)[uU]?)?',
-                             literal[0]) if len(literal) == 1 else None
-        if match is None:
+        parsed = integer_literal(literal[0]) if len(literal) == 1 else None
+        if parsed is None:
             issues.append('array bound needs a positive integer literal: '+' '.join(expression))
         else:
-            digits = match[1]
-            base = 16 if digits.lower().startswith('0x') else 2 if digits.lower().startswith('0b') else 8 if digits.startswith('0') else 10
-            value = int(digits, base)
+            value = parsed[0]
             count *= value
             if not 0 < value <= 2147483647 or not 0 < count <= 2147483647:
                 issues.append('array dimensions exceed the supported positive int range')
@@ -381,10 +387,31 @@ def members(kind, values):
     return result, issues
 
 
+def enum_initializer(expression, known):
+    original, sign = expression, 1
+    while len(expression) >= 3 and expression[0] == '(' and expression[-1] == ')':
+        expression = expression[1:-1]
+    if expression and expression[0] in ('+', '-'):
+        sign = -1 if expression[0] == '-' else 1
+        expression = expression[1:]
+        while len(expression) >= 3 and expression[0] == '(' and expression[-1] == ')':
+            expression = expression[1:-1]
+    if len(expression) != 1:
+        raise AnalysisError('unsupported enum initializer: '+' '.join(original))
+    parsed = integer_literal(expression[0])
+    if parsed is not None:
+        if sign < 0 and 'u' in parsed[1].lower():
+            raise AnalysisError('negative unsigned enum initializer needs C expression analysis')
+        return sign*parsed[0], []
+    if expression[0] in known and known[expression[0]] is not None:
+        return sign*known[expression[0]], ['enumerator '+expression[0]]
+    raise AnalysisError('enum initializer needs an earlier supported enumerator: '+' '.join(original))
+
+
 class CTypeIndex:
     """Conservative, file-scope C type graph; declarations are never relocated."""
     def __init__(self, tokens, ppc):
-        self.nodes, self.cache = {}, {}
+        self.nodes, self.cache, self.constants = {}, {}, {}
         values = [t.value for t in tokens]
         matching = pairs(tokens)
         skipped = {d.tokens[0].start: d for d in ppc if d.scope == 'global'}
@@ -416,12 +443,63 @@ class CTypeIndex:
                     i += 1
             self.index(tokens[start:i])
 
-    def add(self, name, kind, tokens, references, issues, arrays=None, pointer_references=(), value_references=None):
+    def add(self, name, kind, tokens, references, issues, arrays=None, pointer_references=(), value_references=None,
+            enum_values=None, constant_value=None):
         self.nodes.setdefault(name, []).append(dict(name=name, kind=kind,
             start=tokens[0].start, end=tokens[-1].end, line=tokens[0].line,
             tokens=[t.value for t in tokens], requires=sorted(set(references)), issues=issues,
             arrays=arrays or [], pointer_requires=sorted(set(pointer_references)),
-            value_requires=sorted(set(references if value_references is None else value_references))))
+            value_requires=sorted(set(references if value_references is None else value_references)),
+            enum_values=enum_values or [], constant_value=constant_value))
+
+    def index_enum(self, tokens, head, body, end, tag, typedef):
+        values = [t.value for t in tokens]
+        issues, entries, references, local = [], [], [], set()
+        previous, offset = None, body+1
+        chunks = split_groups(values[body+1:end], ',')
+        if not chunks:
+            issues.append('empty C enum needs semantic analysis')
+        for chunk in chunks:
+            part = tokens[offset:offset+len(chunk)]
+            offset += len(chunk)+1
+            if not chunk or not identifier(chunk[0]):
+                issues.append('unsupported C enumerator declaration: '+' '.join(chunk))
+                continue
+            name, value, requires, errors = chunk[0], None, [], []
+            try:
+                if name in local:
+                    raise AnalysisError('duplicate C enumerator: '+name)
+                if len(chunk) == 1:
+                    requires = ['enumerator '+previous] if previous else []
+                    if previous and self.constants[previous] is None:
+                        raise AnalysisError('implicit enum value follows an unsupported initializer: '+previous)
+                    value = self.constants[previous]+1 if previous else 0
+                elif chunk[1:2] == ['=']:
+                    value, requires = enum_initializer(chunk[2:], self.constants)
+                else:
+                    raise AnalysisError('unsupported C enumerator declaration: '+' '.join(chunk))
+                if not -2147483648 <= value <= 2147483647:
+                    raise AnalysisError('enum value exceeds the supported signed int range: '+name)
+            except AnalysisError as error:
+                value = None
+                errors.append(str(error))
+            self.add('enumerator '+name, 'enumerator', part, requires, errors, constant_value=value)
+            self.constants[name] = value
+            local.add(name)
+            previous = name
+            issues.extend(errors)
+            references.append('enumerator '+name)
+            entries.append(dict(name=name, value=value, initializer=chunk[2:] if len(chunk) > 1 else None))
+        tail = values[end+1:]
+        alias = tail[0] if typedef and len(tail) == 2 and tail[1] == ';' and identifier(tail[0]) else None
+        if (typedef and alias is None) or (not typedef and tail != [';']):
+            issues.append('C enum is coupled to unsupported declarators or attributes')
+        if tag:
+            self.add('enum '+tag, 'enum', tokens[head:end+1], references, issues, enum_values=entries)
+            if alias:
+                self.add('typedef '+alias, 'typedef', tokens, ['enum '+tag], [])
+        elif alias:
+            self.add('typedef '+alias, 'enum', tokens, references, issues, enum_values=entries)
 
     def index(self, tokens):
         if not tokens:
@@ -439,13 +517,16 @@ class CTypeIndex:
                 end = pairs(tokens).get(body)
                 if end is None:
                     return
+                if kind == 'enum':
+                    self.index_enum(tokens, head, body, end, tag, typedef)
+                    return
                 fields, issues = members('case', values[body+1:end])
                 references = [ref for field in fields for ref in field['references']]
                 pointers = [ref for field in fields if field['indirect'] for ref in field['references']]
                 values_required = [ref for field in fields if not field['indirect'] for ref in field['references']]
                 arrays = [dict(member=field['name'], bounds=field['array_bounds']) for field in fields if field['array_bounds']]
-                if any(field['default'] for field in fields) or kind == 'enum':
-                    issues.append('ordinary enum/default fields need semantic analysis')
+                if any(field['default'] for field in fields):
+                    issues.append('default fields in C records need semantic analysis')
                 tail = values[end+1:]
                 alias = tail[0] if typedef and len(tail) == 2 and tail[1] == ';' and identifier(tail[0]) else None
                 if (typedef and alias is None) or (not typedef and tail != [';']):
@@ -493,8 +574,8 @@ class CTypeIndex:
             node = visible[-1]
             if node['issues']:
                 raise AnalysisError(current+': '+'; '.join(node['issues']))
-            if node['kind'] == 'record' and len(visible) != 1:
-                raise AnalysisError('repeated C record definitions need semantic analysis: '+current)
+            if node['kind'] in ('record', 'enum', 'enumerator') and len(visible) != 1:
+                raise AnalysisError('repeated C definitions need semantic analysis: '+current)
             graph[current] = node
             pending.extend(reversed(node['requires']))
         if (name, site) not in self.cache:
@@ -525,7 +606,10 @@ class CTypeIndex:
                     node = graph[key]
                     edges = [(ref, ref in node['value_requires'], ref in node['pointer_requires'],
                               signatures[ref] if component_ids[ref] != i else None) for ref in node['requires']]
-                    description.append((key, node['tokens'], edges))
+                    definition = (key, node['tokens'], edges)
+                    if node['kind'] == 'enumerator':
+                        definition += (node['constant_value'],)
+                    description.append(definition)
                 signature = digest(json.dumps(description, ensure_ascii=False, separators=(',', ':')).encode())
                 recursive = len(component) > 1 or component[0] in graph[component[0]]['requires']
                 for key in component:
@@ -591,8 +675,14 @@ def type_dependencies(ordered, parsed_members, indexes):
                 tokens=node['tokens'], sha256=node['sha256'], views=[], arrays=node['arrays'],
                 pointer_requires=node['pointer_requires'], value_requires=node['value_requires'],
                 recursive_group=node['recursive_group']))
+            if node['kind'] == 'enum':
+                entry.setdefault('enum_values', node['enum_values'])
+            elif node['kind'] == 'enumerator':
+                entry.setdefault('value', node['constant_value'])
             view = dict(unit=unit, preprocessed_line=node['line'], preprocessed_start=node['start'],
                         sha256=node['sha256'], recursive_group=node['recursive_group'])
+            if node['kind'] == 'enumerator':
+                view['value'] = node['constant_value']
             if view not in entry['views']:
                 entry['views'].append(view)
 
@@ -1152,6 +1242,15 @@ def preprocessed_arguments(arguments):
     return result
 
 
+def enum_value_checks(groups, unit):
+    values = {}
+    for group in groups:
+        for node in group['type_dependencies']['nodes']:
+            if node['kind'] == 'enumerator' and any(view['unit'] == unit for view in node['views']):
+                values[node['name'][11:]] = node['value']
+    return ['('+name+') == ('+str(value)+')' for name, value in sorted(values.items())]
+
+
 def prepare(compiler, target, output, units, files, groups, diagnostics, artifacts):
     blocked = [g['name'] for g in groups if g['status'] == 'blocked']
     if blocked or any(d['severity'] == 'error' for d in diagnostics):
@@ -1281,10 +1380,12 @@ def prepare(compiler, target, output, units, files, groups, diagnostics, artifac
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
             if process.returncode:
                 raise AnalysisError('prepared unit did not compile: '+unit['file']+'\n'+process.stderr)
-            checks = array_bound_checks(groups, unit['id'])
+            array_checks = array_bound_checks(groups, unit['id'])
+            enum_checks = enum_value_checks(groups, unit['id'])
+            checks = array_checks+enum_checks
             if checks:
-                probe = work/(unit['id']+'.array-check.c')
-                name = '__ppc_close_array_check_'+unit['id']
+                probe = work/(unit['id']+'.type-check.c')
+                name = '__ppc_close_type_check_'+unit['id']
                 while name in right:
                     name += '_x'
                 # A false constant creates duplicate case 0 labels. This uses
@@ -1293,18 +1394,20 @@ def prepare(compiler, target, output, units, files, groups, diagnostics, artifac
                 body = '\n'.join('switch (0) { case 0: case ('+condition+'):; }' for condition in checks)
                 probe.write_text(actual+'\nstatic void '+name+'(void) {\n'+body+'\n}\n', encoding='utf-8')
                 process = subprocess.run([str(compiler), *preprocessed_arguments(unit['arguments']),
-                                          '-x', 'c', '-S', str(probe), '-o', str(work/(unit['id']+'.array-check.s'))],
+                                          '-x', 'c', '-S', str(probe), '-o', str(work/(unit['id']+'.type-check.s'))],
                                          cwd=work, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
                 if process.returncode:
-                    raise AnalysisError('prepared array bounds did not validate: '+unit['file']+'\n'+process.stderr)
-            unit['array_bound_checks'] = checks
+                    subject = 'array/enum checks' if array_checks and enum_checks else 'array bounds' if array_checks else 'enum values'
+                    raise AnalysisError('prepared '+subject+' did not validate: '+unit['file']+'\n'+process.stderr)
+            unit['array_bound_checks'] = array_checks
+            unit['enum_value_checks'] = enum_checks
             unit['validated_preprocessed_sha256'] = digest(actual.encode())
     for path, record in files.items():
         if digest(path.read_bytes()) != record['sha256']:
             raise AnalysisError('input changed while preparing: '+str(path))
     return dict(closed_types=list(headers), type_headers=headers, units=prepared_units,
                 files=copied, moves=moves, includes=includes,
-                validation='whole-preprocessed-token-comparison-native-assembly-and-array-bound-checks')
+                validation='whole-preprocessed-token-comparison-native-assembly-and-type-checks')
 
 
 def publish(output, artifacts):
