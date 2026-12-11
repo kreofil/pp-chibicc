@@ -24,6 +24,8 @@ static bool opt_emit_llvm;
 static bool opt_closed_program;
 static StringArray opt_closed_families;
 static StringArray opt_closed_types;
+static StringArray opt_closed_c_functions;
+static StringArray opt_closed_c_data;
 static char *opt_closed_report;
 static Backend opt_backend;
 static bool opt_backend_explicit;
@@ -60,6 +62,7 @@ static void usage(int status) {
   fprintf(stderr, "  --closed-type=NAME    close a named PPC registry (open union requires sizeof)\n");
   fprintf(stderr, "  --closed-type=-all    select every described PPC generalization\n");
   fprintf(stderr, "  --closed-report=PATH  final closure manifest (default: OUTPUT.closed.json)\n");
+  fprintf(stderr, "  --closed-c-function=NAME / --closed-c-data=NAME  declare a plain-C external symbol\n");
   fprintf(stderr, "  -O0/-O1/-O2/-O3/-Os/-Oz  LLVM optimization level (default: -O0)\n");
   fprintf(stderr, "  PPCHIBICC_LLVM_OPT / PPCHIBICC_LLVM_LLC override tool paths\n");
   fprintf(stderr, "  .c/.ppc are source files; .h/.pph are headers (-E/-M, or explicit -x c)\n");
@@ -68,7 +71,7 @@ static void usage(int status) {
 
 static bool take_arg(char *arg) {
   char *x[] = {
-    "-o", "-I", "-idirafter", "-include", "-x", "-MF", "-MT", "-Xlinker",
+    "-o", "-I", "-L", "-idirafter", "-include", "-x", "-MF", "-MT", "-Xlinker",
   };
 
   for (int i = 0; i < sizeof(x) / sizeof(*x); i++)
@@ -208,6 +211,16 @@ static void parse_args(int argc, char **argv) {
     if (!strncmp(argv[i], "--closed-report=", 16)) {
       opt_closed_report = argv[i] + 16;
       if (!*opt_closed_report) error("empty --closed-report");
+      continue;
+    }
+    if (!strncmp(argv[i], "--closed-c-function=", 20)) {
+      if (!argv[i][20]) error("empty --closed-c-function");
+      strarray_push(&opt_closed_c_functions, argv[i] + 20);
+      continue;
+    }
+    if (!strncmp(argv[i], "--closed-c-data=", 16)) {
+      if (!argv[i][16]) error("empty --closed-c-data");
+      strarray_push(&opt_closed_c_data, argv[i] + 16);
       continue;
     }
 
@@ -430,6 +443,8 @@ static void parse_args(int argc, char **argv) {
     error("no input files");
 
   if (opt_closed_program) {
+    if ((opt_closed_c_functions.len || opt_closed_c_data.len) && (opt_c || opt_E || opt_M))
+      error("--closed-c-function and --closed-c-data are link-stage options");
     if (opt_closed_types.len && (opt_E || opt_M))
       error("--closed-type is a link-stage option");
     if (opt_backend_explicit && opt_backend != BACKEND_LLVM)
@@ -439,6 +454,8 @@ static void parse_args(int argc, char **argv) {
     if (opt_c && (opt_closed_families.len || opt_closed_types.len || opt_closed_report))
       error("--closed-family, --closed-type and --closed-report are link-stage options");
     opt_backend = BACKEND_LLVM;
+  } else if (opt_closed_c_functions.len || opt_closed_c_data.len) {
+    error("--closed-c-function and --closed-c-data require --closed-program");
   } else if (opt_closed_families.len || opt_closed_types.len || opt_closed_report) {
     error("--closed-family, --closed-type and --closed-report require --closed-program");
   }
@@ -874,6 +891,10 @@ static FileType get_file_type(char *filename) {
     return FILE_AR;
   if (endswith(filename, ".so"))
     return FILE_DSO;
+  char *base = strrchr(filename, '/');
+  char *so = strstr(base ? base + 1 : filename, ".so.");
+  if (so && so[4] && strspn(so + 4, "0123456789.") == strlen(so + 4))
+    return FILE_DSO;
   if (endswith(filename, ".o"))
     return FILE_OBJ;
   if (endswith(filename, ".c") || endswith(filename, ".ppc"))
@@ -932,12 +953,43 @@ static char *output_temporary(char *path) {
   return temporary;
 }
 
+// Preserve native archive/group order after the single combined PPC object.
+// Keep options which could replace the output, entry point or linker script out.
+static void closed_linker_flags(StringArray *libraries, char *input) {
+  char *arg = strtok(strdup(input + 4), ",");
+  if (!arg) error("empty closed-program linker option");
+  while (arg) {
+    if (!strcmp(arg, "-rpath") || !strcmp(arg, "--rpath") ||
+        !strcmp(arg, "-rpath-link") || !strcmp(arg, "--rpath-link")) {
+      strarray_push(libraries, arg);
+      arg = strtok(NULL, ",");
+      if (!arg || !*arg) error("missing closed-program linker path: %s", input);
+    } else if (strcmp(arg, "--as-needed") && strcmp(arg, "--no-as-needed") &&
+               strcmp(arg, "--start-group") && strcmp(arg, "--end-group") &&
+               strcmp(arg, "--whole-archive") && strcmp(arg, "--no-whole-archive") &&
+               strcmp(arg, "--enable-new-dtags") && strcmp(arg, "--disable-new-dtags") &&
+               strcmp(arg, "-s") && strncmp(arg, "-rpath=", 7) &&
+               strncmp(arg, "--rpath=", 8) && strncmp(arg, "-rpath-link=", 12) &&
+               strncmp(arg, "--rpath-link=", 13)) {
+      error("unsupported closed-program linker option: %s", arg);
+    }
+    strarray_push(libraries, arg);
+    arg = strtok(NULL, ",");
+  }
+}
+
 static void build_closed_program(int argc, char **argv) {
   if (opt_MD && !opt_c)
     error("--closed-program dependency generation requires separate -c compilation");
-  for (int i = 0; i < ld_extra_args.len; i++)
-    if (strcmp(ld_extra_args.data[i], "-static") && strcmp(ld_extra_args.data[i], "-s"))
-      error("unsupported closed-program linker option: %s", ld_extra_args.data[i]);
+  for (int i = 0; i < ld_extra_args.len; i++) {
+    char *arg = ld_extra_args.data[i];
+    if (!strcmp(arg, "-L")) {
+      if (opt_c || opt_S) error("native library paths require executable linking");
+      if (++i == ld_extra_args.len) error("missing closed-program library path");
+    } else if (strcmp(arg, "-static") && strcmp(arg, "-s")) {
+      error("unsupported closed-program linker option: %s", arg);
+    }
+  }
   char *output = opt_o ? opt_o : opt_c ? NULL : opt_S ?
     (input_paths.len == 1 ? replace_extn(input_paths.data[0], opt_emit_llvm ? ".ll" : ".s") :
      opt_emit_llvm ? "a.ll" : "a.s") : "a.out";
@@ -954,12 +1006,18 @@ static void build_closed_program(int argc, char **argv) {
         (report && !strcmp(canonical_output(report), canonical_output(input))))
       error("closed-program output would overwrite an input: %s", input);
   }
-  StringArray modules = {}, libraries = {};
+  StringArray modules = {}, libraries = {}, native_inputs = {};
   for (int i = 0; i < input_paths.len; i++) {
     char *input = input_paths.data[i];
-    if (!strcmp(input, "-lm")) {
-      if (opt_c || opt_S) error("-lm requires executable linking");
+    if (!strncmp(input, "-l", 2)) {
+      if (opt_c || opt_S) error("native libraries require executable linking");
+      if (!input[2]) error("missing closed-program library name");
       strarray_push(&libraries, input);
+      continue;
+    }
+    if (!strncmp(input, "-Wl,", 4)) {
+      if (opt_c || opt_S) error("native linker options require executable linking");
+      closed_linker_flags(&libraries, input);
       continue;
     }
     if (input[0] == '-' && strcmp(input, "-"))
@@ -993,6 +1051,10 @@ static void build_closed_program(int argc, char **argv) {
       strarray_push(&modules, input);
     } else if (type == FILE_OBJ && is_closed_object(input)) {
       strarray_push(&modules, input);
+    } else if (type == FILE_OBJ || type == FILE_AR || type == FILE_DSO) {
+      if (opt_c || opt_S) error("native inputs require executable linking: %s", input);
+      strarray_push(&libraries, input);
+      strarray_push(&native_inputs, input);
     } else {
       error("closed program requires source, raw .ll, or --closed-program -c objects: %s", input);
     }
@@ -1028,6 +1090,16 @@ static void build_closed_program(int argc, char **argv) {
   for (int i = 0; i < opt_closed_types.len; i++) {
     strarray_push(&command, format("--type=%s", opt_closed_types.data[i]));
   }
+  for (int i = 0; i < opt_closed_c_functions.len; i++)
+    strarray_push(&command, format("--c-function=%s", opt_closed_c_functions.data[i]));
+  for (int i = 0; i < opt_closed_c_data.len; i++)
+    strarray_push(&command, format("--c-data=%s", opt_closed_c_data.data[i]));
+  for (int i = 0; i < native_inputs.len; i++)
+    strarray_push(&command, format("--native-input=%s", native_inputs.data[i]));
+  for (int i = 0; i < ld_extra_args.len; i++)
+    strarray_push(&command, format("--native-link-arg=%s", ld_extra_args.data[i]));
+  for (int i = 0; i < libraries.len; i++)
+    strarray_push(&command, format("--native-link-arg=%s", libraries.data[i]));
   for (int i = 0; i < modules.len; i++) strarray_push(&command, modules.data[i]);
   strarray_push(&command, NULL);
   run_subprocess(command.data);

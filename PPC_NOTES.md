@@ -1,16 +1,33 @@
-# PPC extension snapshot 40
+# PPC extension snapshot 41
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+Closed executables can link ordinary C ELF objects, archives and shared libraries
+(including versioned .so names), -L/-l and bounded rpath/archive-group linker
+options after the combined PPC object. Repeatable --closed-c-function=NAME and
+--closed-c-data=NAME declare the project's external C interface; missing, invalid,
+reserved __ppc_ and wrong-kind declarations remain errors. These are build-author
+assertions that native inputs add no PPC registrations, not binary inspection.
+All PPC definitions/registrations must still be supplied as raw IR. The manifest
+records the declared/used interface, hashes explicit native files and records
+native link arguments; libraries found through -l and their dependencies are not
+hashed. CMake exposes C_FUNCTIONS/C_DATA only on the final executable; ordinary
+STATIC/SHARED/OBJECT C targets are linked without enabling closed IR mode on them.
+The closed-c-library example checks a mixed integer/floating aggregate return,
+shared writable data, callbacks and sealed PPC dispatch. Native/archive/shared,
+O0/O2, CMake and output-preservation regressions cover the new boundary. The PPC
+source/object/registration ABI and ordinary linking semantics are unchanged.
+An explicitly declared C main can live in a native object and call exported PPC
+module functions; otherwise the entry definition must remain visible in IR.
 
 The closed-program runtime accepts libc tcgetattr, tcsetattr, select and system.
 No extra linker library is needed for these C/POSIX APIs. A PTY regression at
 O0/O2 checks terminal attributes, select/read input, restoration, system(NULL)
 and static PPC dispatch together. Unknown external symbols still require user
-IR or reviewed runtime support; their diagnostic now distinguishes the two.
-Arbitrary native application libraries/linker options remain outside the closed
-mode. Ordinary linking supports them as before; PPC registrations must remain
-visible in the complete IR input set. Source/object/registration ABI is unchanged.
+IR, a declared plain-C interface or reviewed runtime support. PPC registrations
+must remain visible in the complete IR input set. Source/object/registration ABI
+is unchanged.
 
 --closed-type=-all expands to every PPC generalization described by the linked
 program, including source-const and opaque views. The ordinary selector all

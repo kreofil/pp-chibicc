@@ -143,23 +143,152 @@ int main(void) { Open.a x; return choose<&x>() != 17; }
         self.assertIn('api.h', dep.read_text())
         for flag in ('-E', '-M'):
             run(options.compiler, '--closed-program', flag, self.sources[0], env=dict(ENV, PATH=''))
-        for flags in (['--backend=x86-64'], ['-shared'], ['-MD'], ['-lunknown'], ['-Wl,-s'],
+        for flags in (['--backend=x86-64'], ['-shared'], ['-MD'], ['-lunknown'], ['-Wl,-e,other'],
                       ['--closed-family=absent'], ['--closed-family='], ['--closed-report=']):
             run(options.compiler, '--closed-program', *self.objects, *flags,
                 '-o', self.out/'invalid.exe', failure=True)
         run(options.compiler, '--closed-family=registry_combine', *self.objects, failure=True)
 
-    def test_native_objects_and_external_modules_are_rejected(self):
+    def test_external_modules_still_require_ir_or_a_c_interface(self):
         source = self.source('native', 'int main(void) { return 0; }\n')
         obj = self.out/'native.o'
         run(options.host_cc, '-c', source, '-o', obj)
         result = run(options.compiler, '--closed-program', obj, '-o', self.out/'native.exe', failure=True)
-        self.assertIn('requires source, raw .ll', result.stderr)
+        self.assertIn('closed program has no user modules', result.stderr)
         source = self.source('external', 'int unknown_application(void); int main(void) { return unknown_application(); }\n')
         run(options.compiler, '--closed-program', source, '-o', self.out/'external.exe', failure=True)
         source = self.source('math', '#include <math.h>\nint main(int argc, char **argv) { return sqrt((double)argc) != 1.0; }\n')
         run(options.compiler, '--closed-program', source, '-lm', '-o', self.out/'math.exe')
         run(self.out/'math.exe')
+
+    def native_fixture(self, name):
+        folder = self.out/(name+" C library ' space")
+        folder.mkdir(exist_ok=True)
+        example = self.root/'examples/llvm/closed-c-library'
+        obj = folder/'native.o'
+        run(options.host_cc, '-fPIC', '-c', example/'native.c', '-o', obj)
+        interface = ['--closed-c-function=host_pair', '--closed-c-function=host_apply',
+                     '--closed-c-data=host_bias']
+        return folder, example/'main.c', obj, interface
+
+    def check_native_program(self, exe):
+        self.assertEqual('closed C library OK\n', run(exe).stdout)
+        report = json.loads(Path(str(exe)+'.closed.json').read_text())
+        self.assertEqual(['evaluate'], report['selected_families'])
+        self.assertTrue(report['state_optimization_applied'])
+        self.assertEqual(dict(functions=['host_apply', 'host_pair'], data=['host_bias']), report['external_c'])
+        self.assertEqual(report['external_c'], report['audit']['external_c_symbols'])
+        self.assertEqual('plain-c-without-ppc-registrations', report['native_input_contract'])
+        return report
+
+    def test_plain_c_objects_with_closed_dispatch(self):
+        folder, source, native, interface = self.native_fixture('objects')
+        self.assertTrue(native.read_bytes().startswith(b'\x7fELF'))
+        obj = folder/'application.o'
+        run(options.compiler, '--closed-program', '-c', source, '-o', obj)
+        for level in ('0', '2'):
+            exe = folder/('program-O'+level)
+            run(options.compiler, '--closed-program', '--closed-type=-all', '-O'+level,
+                source if level == '0' else obj, native, *interface, interface[0], '-o', exe)
+            report = self.check_native_program(exe)
+            self.assertEqual([dict(path=str(native.resolve()),
+                                  sha256=hashlib.sha256(native.read_bytes()).hexdigest())], report['native_inputs'])
+            self.assertEqual([str(native)], report['native_link_args'])
+
+    def test_plain_c_archives_and_shared_libraries(self):
+        folder, source, obj, interface = self.native_fixture('libraries')
+        archive, shared = folder/'libhost_native.a', folder/'libhost_native.so'
+        run('ar', 'rcs', archive, obj)
+        run(options.host_cc, '-shared', obj, '-o', shared)
+        versioned = folder/'libhost_native.so.1.2'
+        shutil.copyfile(shared, versioned)
+        cases = [([archive], [archive]),
+                 ([shared, '-Wl,-rpath,'+str(folder)], [shared]),
+                 ([versioned], [versioned]),
+                 (['-L'+str(folder), '-Wl,--start-group', '-l:libhost_native.a', '-Wl,--end-group'], []),
+                 (['-L', folder, '-lhost_native', '-Wl,--as-needed,-rpath,'+str(folder)], [])]
+        for i, (inputs, recorded) in enumerate(cases):
+            for level in ('0', '2'):
+                exe = folder/('library-'+str(i)+'-O'+level)
+                run(options.compiler, '--closed-program', '--closed-type=-all', '-O'+level,
+                    source, *inputs, *interface, '-o', exe)
+                report = self.check_native_program(exe)
+                self.assertEqual([str(path.resolve()) for path in recorded],
+                                 [row['path'] for row in report['native_inputs']])
+                self.assertTrue(report['native_link_args'])
+
+    def test_c_interface_validation_and_failed_link_preserve_outputs(self):
+        folder, source, native, interface = self.native_fixture('interface')
+        exe, report = folder/'program', folder/'program.closed.json'
+        cases = [([], '--closed-c-data=host_bias'),
+                 (interface[:2], '--closed-c-data=host_bias'),
+                 (interface[1:], 'host_pair'),
+                 (interface+['--closed-c-data=host_pair'], 'declarations conflict'),
+                 (['--closed-c-function=host_bias', *interface[:2]], 'declared as data'),
+                 (['--closed-c-data=host_pair', interface[1], interface[2]], 'declared as a function'),
+                 (interface+['--closed-c-function=__ppc_hidden'], 'reserved'),
+                 (interface+['--closed-c-function=not-a-C-name'], 'invalid'),
+                 (['--closed-c-function='], 'empty'),
+                 (['--closed-c-data='], 'empty')]
+        for flags, needle in cases:
+            exe.write_text('old executable')
+            report.write_text('old report')
+            result = run(options.compiler, '--closed-program', source, native, *flags, '-o', exe, failure=True)
+            self.assertIn(needle, result.stderr)
+            self.assertEqual('old executable', exe.read_text())
+            self.assertEqual('old report', report.read_text())
+        # A declared interface is not a definition: the native linker must find it.
+        result = run(options.compiler, '--closed-program', source, *interface, '-o', exe, failure=True)
+        self.assertIn('host_pair', result.stderr)
+        self.assertEqual('old executable', exe.read_text())
+        self.assertEqual('old report', report.read_text())
+        for mode in ([], ['--closed-program', '-c'], ['--closed-program', '-E']):
+            result = run(options.compiler, *mode, source, interface[0], '-o', exe, failure=True)
+            self.assertIn('--closed-c-function', result.stderr)
+        result = run(options.compiler, '--closed-program', source, native, *interface,
+                     '-o', native, failure=True)
+        self.assertIn('overwrite an input', result.stderr)
+        self.assertTrue(native.read_bytes().startswith(b'\x7fELF'))
+        for flags in (['-S', native], ['-S', '-L', folder], ['-Wl,-T,custom.ld'], ['-Wl,-rpath']):
+            run(options.compiler, '--closed-program', source, *interface, *flags, '-o', exe, failure=True)
+        error = run(options.compiler, '--closed-program', source, '-L', failure=True)
+        self.assertIn('ppchibicc [', error.stderr)
+
+    def test_cmake_native_c_libraries(self):
+        example = self.root/'examples/llvm/closed-c-library'
+        for kind in ('STATIC', 'SHARED', 'OBJECT'):
+            build = self.out/('C library cmake '+kind)
+            run(options.cmake, '-S', example, '-B', build,
+                '-DCMAKE_C_COMPILER='+str(options.compiler), '-DHOST_LIBRARY_KIND='+kind)
+            run(options.cmake, '--build', build)
+            self.check_native_program(build/'program')
+            run(Path(options.cmake).with_name('ctest'), '--test-dir', build, '--output-on-failure')
+
+    def test_native_c_main_calls_a_closed_ppc_module(self):
+        folder, source, native, interface = self.native_fixture('native-main')
+        library = self.source('ppc-library-entry', source.read_text().replace(
+            'int main(void)', 'int run_request(void)'))
+        # Preserve the C API header next to the generated library source.
+        shutil.copyfile(source.with_name('native.h'), library.with_name('native.h'))
+        main = self.source('native-entry', 'int run_request(void); int main(void) { return run_request(); }\n')
+        obj = folder/'main.o'
+        run(options.host_cc, '-c', main, '-o', obj)
+        exe = folder/'program'
+        error = run(options.compiler, '--closed-program', library, obj, native,
+                    *interface, '-o', exe, failure=True)
+        self.assertIn('program entry definition is missing', error.stderr)
+        for level in ('0', '2'):
+            run(options.compiler, '--closed-program', '--closed-type=-all', '-O'+level,
+                library, obj, native, *interface, '--closed-c-function=main', '-o', exe)
+            self.assertEqual('closed C library OK\n', run(exe).stdout)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(['evaluate'], report['selected_families'])
+            self.assertTrue(report['state_optimization_applied'])
+            self.assertIn('main', report['external_c']['functions'])
+        error = run(options.compiler, '--closed-program', library, native, *interface,
+                    '--closed-c-function=main', '-o', exe, failure=True)
+        self.assertIn('main', error.stderr)
+        self.assertEqual('closed C library OK\n', run(exe).stdout)
 
     def test_reallocarray_runtime(self):
         exe = self.out/'reallocarray.exe'

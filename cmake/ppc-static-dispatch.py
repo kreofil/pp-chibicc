@@ -2,8 +2,8 @@
 """Freeze resolved all-closed PPC tables in an explicitly closed LLVM program.
 
 Inputs must be raw ppchibicc LLVM translation units with v2 dispatch metadata.
-The explicit closed-program contract includes every user module; unresolved
-references are restricted to the supported C runtime and LLVM intrinsics.
+The closed-program contract includes every PPC registration module. Native C
+inputs are linked later under an explicit interface without PPC registrations.
 """
 from __future__ import annotations
 
@@ -38,8 +38,7 @@ ENTRY = re.compile(r'\{ i32, ptr, ptr \} \{ i32 (\d+), ptr ('+NAME+r'), ptr null
 ROLES = {"allocate": ("ctors", 201), "release": ("dtors", 201),
          "handler": ("ctors", 301), "default": ("ctors", 301), "check": ("ctors", 351),
          "stub": ("ctors", 361)}
-# A bounded first executable mode: application helpers must be supplied as IR.
-# Dynamic loading APIs and arbitrary native application libraries are excluded.
+# Known runtime APIs need no project-specific external C declaration.
 C_FUNCTIONS = set("""abort exit _Exit _exit atexit __assert_fail __errno_location
 malloc calloc realloc reallocarray free aligned_alloc posix_memalign
 memcpy memmove memset memcmp memchr strlen strnlen strcmp strncmp strcpy strncpy
@@ -223,7 +222,18 @@ def audit_uses(text, tables, removed):
         raise ValueError("unaccounted global reference to dispatch state: " + line[:160])
 
 
-def check_externals(text):
+def c_interface(functions, data):
+    functions, data = set(functions), set(data)
+    for name in functions | data:
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', name) or name.startswith('__ppc_'):
+            raise ValueError('invalid or reserved external C symbol: '+name)
+    if functions & (data | C_DATA) or data & C_FUNCTIONS:
+        raise ValueError('external C function/data declarations conflict')
+    return functions, data
+
+
+def check_externals(text, c_functions=(), c_data=()):
+    c_functions, c_data = c_interface(c_functions, c_data)
     externals = []
     for line in text.splitlines():
         if line.startswith('declare '):
@@ -231,14 +241,19 @@ def check_externals(text):
             if not refs:
                 raise ValueError("unsupported external declaration")
             name = refs[0]
-            if name not in C_FUNCTIONS and not name.startswith('llvm.'):
+            if name in c_data:
+                raise ValueError('external C data declared as a function in LLVM: '+name)
+            if name not in C_FUNCTIONS | c_functions and not name.startswith('llvm.'):
                 raise ValueError("external function is outside the supported closed-program runtime: " + name+
-                                 "; provide a user LLVM module or add runtime support for its library")
+                                 "; provide a user LLVM module or declare --closed-c-function="+name+
+                                 " for a plain-C library without PPC registrations")
             externals.append(name)
         elif re.match('^'+NAME+r' = (?:external|extern_weak) ', line):
             name = globals_in(line)[0]
-            if name not in C_DATA:
-                raise ValueError("external data requires a user LLVM module: " + name)
+            if name in c_functions:
+                raise ValueError('external C function declared as data in LLVM: '+name)
+            if name not in C_DATA | c_data:
+                raise ValueError("external data requires a user LLVM module or --closed-c-data="+name)
             externals.append(name)
     return sorted(set(externals))
 
@@ -447,7 +462,7 @@ def resolve_opaque(text, static_types):
     return text+''.join(line for _, line in additions), opaque_runtime, resolved
 
 
-def transform(text, module_path, families, entry, opaque_runtime=None):
+def transform(text, module_path, families, entry, opaque_runtime=None, c_functions=(), c_data=()):
     chosen = {family["name"] for family in families}
     _, descriptors = dispatch.read_module(module_path)
     selected = [f for f in descriptors if f["name"] in chosen]
@@ -455,9 +470,9 @@ def transform(text, module_path, families, entry, opaque_runtime=None):
     tables = {family["table"] for family in families}
     audit_uses(text, tables, removed)
     fns = functions(text)
-    if entry not in fns:
+    if entry not in fns and entry not in c_functions:
         raise ValueError("program entry definition is missing: " + entry)
-    externals = check_externals(text)
+    externals = check_externals(text, c_functions, c_data)
     targets = {cell["handlers"][0]["symbol"] for f in families for cell in f["cells"]}
     edits = []
     for name, fn in fns.items():
@@ -532,12 +547,16 @@ def atomic_outputs(outputs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('modules', nargs='+', type=Path)
-    parser.add_argument('--closed-program', action='store_true', help='assert these are all user program modules')
+    parser.add_argument('--closed-program', action='store_true', help='assert these are all PPC registration modules')
     parser.add_argument('--allow-empty', action='store_true', help='permit a complete program without eligible tables')
     parser.add_argument('--quiet', action='store_true')
     parser.add_argument('--family', action='append', default=[], help='require transformation of this family')
     parser.add_argument('--type', action='append', default=[], help='close a named PPC registry; --type=-all selects every described type (open union requires sizeof)')
     parser.add_argument('--entry', default='main')
+    parser.add_argument('--c-function', action='append', default=[], help='declare a plain-C external function without PPC registrations')
+    parser.add_argument('--c-data', action='append', default=[], help='declare plain-C external data without PPC registrations')
+    parser.add_argument('--native-input', action='append', default=[], type=Path, help='record a native C linker input; never feed it to LLVM')
+    parser.add_argument('--native-link-arg', action='append', default=[], help='record an argument for the final native link')
     parser.add_argument('-o', '--output', required=True, type=Path)
     parser.add_argument('--report', type=Path)
     parser.add_argument('--max-cells', type=int, default=4096)
@@ -550,11 +569,16 @@ def main():
             raise ValueError('--closed-program must explicitly declare the complete user module set')
         if args.max_cells < 1:
             raise ValueError('--max-cells must be positive')
+        c_functions, c_data = c_interface(args.c_function, args.c_data)
         report_path = args.report or Path(str(args.output)+'.json')
         paths = [path.resolve() for path in args.modules]
+        native_paths = [path.resolve() for path in args.native_input]
         outputs = [args.output.resolve(), report_path.resolve()]
-        if len(set(paths)) != len(paths) or len(set(outputs)) != 2 or set(paths) & set(outputs):
+        if (len(set(paths)) != len(paths) or len(set(outputs)) != 2 or
+                (set(paths) | set(native_paths)) & set(outputs) or set(paths) & set(native_paths)):
             raise ValueError('inputs and outputs must be distinct')
+        native_inputs = [dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+                         for path in dict.fromkeys(native_paths)]
         versions = []
         for tool in [args.llvm_as, args.llvm_opt, args.llvm_link]+([args.llvm_llc] if args.llvm_llc else []):
             match = re.search(r'LLVM version (\d+)\.', run(tool, '--version'))
@@ -626,13 +650,19 @@ def main():
             families = [f for f in report['functions'] if f['name'] in chosen]
             if len(families) != len(chosen) or any(f['status'] != 'resolved' for f in families):
                 raise ValueError('linked registry no longer has a unique complete solution')
-            text, audit = transform(text, linked, families, args.entry, opaque_runtime)
+            text, audit = transform(text, linked, families, args.entry, opaque_runtime, c_functions, c_data)
+            audit['external_c_symbols'] = dict(
+                functions=sorted(c_functions & set(audit['external_runtime_symbols'])),
+                data=sorted(c_data & set(audit['external_runtime_symbols'])))
             audit.update(state_audit)
             audit['completeness_checks'] = completeness
             audit['opaque_resolutions'] = resolutions
             audit['closed_program_types'] = [program_types[name] for name in sorted(program_types)]
             manifest = dict(schema='ppchibicc.closed-program.v1', entry=args.entry,
                             target=TARGET, datalayout=LAYOUT, inputs=inputs,
+                            external_c=dict(functions=sorted(c_functions), data=sorted(c_data)),
+                            native_inputs=native_inputs, native_link_args=args.native_link_arg,
+                            native_input_contract='plain-c-without-ppc-registrations',
                             selected_families=sorted(chosen), closed_types=sorted(selected_types),
                             closed_type_selectors=sorted(type_selectors))
             manifest_sha = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
