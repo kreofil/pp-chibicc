@@ -22,10 +22,11 @@ including optimized code, arrays, records and polymorphic handlers.
 
 ## Building the compiler
 
-The independent [PPC source closure analyzer](docs/ppc-source-close-ru.md)
+The independent [PPC source closure utility](docs/ppc-source-close-ru.md)
 accepts source lists or a JSON project and reports enum/case closure candidates.
-Its first stage preserves input files and produces per-unit preprocessing
-snapshots and a planned source map; source rewriting is a later stage.
+With `--prepare` it generates and validates a separate project with closed type
+headers, commented original declarations, source maps and CMake/Make builds.
+Original files and translation-unit boundaries are preserved.
 
 The project uses an out-of-source CMake build. Compiler sources stay in `src`,
 intermediate results are written to `build`, and the successful user-facing

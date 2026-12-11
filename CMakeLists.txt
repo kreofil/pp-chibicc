@@ -315,7 +315,7 @@ if(Python3_Interpreter_FOUND)
             --cmake "${CMAKE_COMMAND}" --build-dir "${CMAKE_BINARY_DIR}"
     DEPENDS ppchibicc_stage1
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    COMMENT "Checking the independent PPC source analyzer"
+    COMMENT "Checking PPC source analysis and prepared projects"
     USES_TERMINAL VERBATIM)
   add_dependencies(test-all test-ppc-source-close)
   add_test(NAME ppc-source-close

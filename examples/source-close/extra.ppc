@@ -2,3 +2,13 @@
 
 Color + { green, blue };
 Value + { double real; void empty; };
+
+int color_code<Color *value>(void) { return 0; }
+int color_code<Color.red *value>(void) { return 1; }
+int color_code<Color.green *value>(void) { return 2; }
+int color_code<Color.blue *value>(void) { return 3; }
+
+int extra_color_code(void) {
+  Color.blue value;
+  return color_code<&value>();
+}

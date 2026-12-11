@@ -2,4 +2,6 @@
 #define SOURCE_CLOSE_TYPES_PPH
 typedef struct Color {} enum { red } Color;
 typedef struct Value {} case { int integer; } Value;
+int color_code<Color *value>(void) = 0;
+int extra_color_code(void);
 #endif

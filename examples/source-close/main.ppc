@@ -3,5 +3,6 @@
 int main(void) {
   Color.red color;
   Value.integer value = {42};
-  return get_spec_var_index(&color) != 1 || value.integer != 42;
+  return get_spec_var_index(&color) != 1 || value.integer != 42 ||
+    color_code<&color>() != 1 || extra_color_code() != 3;
 }

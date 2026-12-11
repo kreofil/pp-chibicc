@@ -9,10 +9,24 @@ and compiler arguments. It uses existing -E/-M preprocessing, keeps translation
 units separate, indexes enum/case definitions and extensions, and reports source
 origins, candidate/closed/blocked states and proposed coordinates. Macro/ambiguous
 origins and unsupported C type dependencies remain blocked. Reports, per-unit .i
-snapshots and a planned source map are emitted atomically; input sources/build
-files are not rewritten. This first analysis stage does not generate const types
-or reuse the separate static-state branch. Installation, docs and regression tests
-are included. Compiler source, language semantics and registration ABI are unchanged.
+snapshots and a source map are emitted atomically; input sources/build files
+are not rewritten. Optional --prepare generates a flat, separate project for
+supported scalar enum/case declarations: guarded const headers at the original
+definition sites, preserved typedefs, commented moved definitions/extensions,
+per-unit copied dependencies/flags, a reusable JSON manifest and CMake/Make
+builds. Whole preprocessed token comparison and per-unit native compilation
+validate the transformation before publication. Unresolved/opaque views, complex
+types, custom line directives, inline assembly and file/time-sensitive macros
+remain rejected. The existing --closed-program pass can build static handler
+tables from prepared sources; the separate static-state branch is not reused.
+35 integration tests cover analysis, preparation, separate native/LLVM linking,
+build systems and input preservation. PPC registration ABI is unchanged.
+
+Standard #line handling now isolates operand preprocessing from outer #if
+groups, allowing directives inside include guards. The requested number applies
+to the following line (correcting an existing off-by-one); nested conditions and
+macro operands are covered in test/line.c. Prepared copies use these directives
+to retain original __FILE__/__LINE__ values around moved code.
 
 Case generalizations now require an explicit type for every specialization
 declaration, including default and + extensions. Tag-only alternatives use

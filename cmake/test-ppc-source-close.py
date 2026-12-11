@@ -3,7 +3,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,6 +46,235 @@ class SourceCloseTests(unittest.TestCase):
 
     def mapping(self):
         return json.loads((self.output/'source-map.json').read_text())
+
+    def prepare_fixture(self):
+        header = self.source('project/types.pph', '''#ifndef FIXTURE_TYPES
+#define FIXTURE_TYPES
+typedef struct Choice {} enum { one } Choice;
+typedef struct Value {} case { default void origin; int integer; } Value;
+int choose<Choice *c>(void) = 0;
+int read_value<Value *v>(void) = 0;
+int from_extra(void);
+#endif
+''')
+        main = self.source('project/main.ppc', '''#include "types.pph"
+int puts(const char *);
+int main(void) {
+  Choice.one c;
+  Value.integer v = {7};
+  Value.origin zero = {};
+  if (choose<&c>() != 11 || read_value<&v>() != 7 || read_value<&zero>() != -1 ||
+      from_extra() != 24 || get_spec_size(Choice) != 3 || get_spec_size(Value) != 3) return 1;
+  puts("prepared fixture OK");
+  return 0;
+}
+''')
+        extra = self.source('project/extra.ppc', '''#include "types.pph"
+Choice + { two };
+Value + { double real; };
+int choose<Choice *c>(void) { return 17; }
+int choose<Choice.one *c>(void) { return 11; }
+int choose<Choice.two *c>(void) { return 22; }
+int read_value<Value *v>(void) { return -1; }
+int read_value<Value.integer *v>(void) { return v->integer; }
+int read_value<Value.real *v>(void) { return (int)v->real; }
+int from_extra(void) {
+  Choice.two c;
+  Value.real v = {2.5};
+  return choose<&c>() + read_value<&v>();
+}
+''')
+        return [main, extra], header
+
+    def compile_prepared(self, name='prepared-program', extra=(), env=None):
+        project = json.loads((self.output/'prepared-project.json').read_text())
+        exe = self.root/name
+        units = project['units']
+        # Each unit retains its own flags; compile objects separately.
+        objects = []
+        for i, unit in enumerate(units):
+            obj = self.root/(name+'-'+str(i)+'.o')
+            run(options.compiler, *unit['arguments'], *extra, '-c', unit['file'], '-o', obj,
+                cwd=self.output, env=env)
+            objects.append(obj)
+        run(options.compiler, *extra, *objects, '-o', exe, env=env)
+        return exe
+
+    def test_prepare_multifile_case_enum_and_preserve_originals(self):
+        files, header = self.prepare_fixture()
+        before = {path: path.read_bytes() for path in [*files, header]}
+        original = self.root/'original'
+        run(options.compiler, *files, '-o', original)
+        self.analyze(*files, extra=['--prepare'])
+        report = self.report()
+        self.assertEqual('prepared', report['stage'])
+        self.assertEqual(['Choice', 'Value'], report['preparation']['closed_types'])
+        self.assertEqual(6, len(report['preparation']['moves']))
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        for move in report['preparation']['moves']:
+            text = (self.output/move['prepared_file']).read_text()
+            self.assertIn('ppc-close-src:', text[move['prepared_start']:move['prepared_end']])
+            self.assertTrue((self.output/move['header']).exists())
+        exe = self.compile_prepared()
+        self.assertEqual(run(original).stdout, run(exe).stdout)
+        # A prepared header now supports the compiler's existing ICE behavior.
+        copied_header = next(row['prepared_file'] for row in report['preparation']['files'] if row['original'] == str(header))
+        probe = self.source('probe.c', '#include "'+str(self.output/copied_header)+'"\n'
+                            'enum { N = get_spec_size(Value), R = get_subtype_index(Value.real) };\n'
+                            'int probe(void) { return N + R; }\n')
+        run(options.compiler, '-S', probe, '-o', self.root/'probe.s')
+
+    def test_prepared_copy_builds_without_original_tree(self):
+        files, _ = self.prepare_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        (self.root/'project').rename(self.root/'original-hidden')
+        self.assertEqual('prepared fixture OK\n', run(self.compile_prepared()).stdout)
+
+    def test_prepare_preserves_file_line_counter_and_inline_neighbors(self):
+        header = self.source('headers.pph', '#ifndef FILE_LINES\n#define FILE_LINES\n'
+                             'static const char *header_file = __FILE__;\n'
+                             'static int header_line = __LINE__;\n#endif\n')
+        source = self.source('locations.ppc', '''#include "headers.pph"
+int strcmp(const char *, const char *);
+int before = __LINE__; typedef struct Kind {} enum { one } Kind; int after = __LINE__;
+int count0 = __COUNTER__;
+Kind + { two };
+int count1 = __COUNTER__;
+#define HERE() __LINE__
+int line = HERE();
+int main(void) {
+  return before != 3 || after != 3 || line != 8 || count0 != 0 || count1 != 1 ||
+    header_line != 4 || strcmp(header_file, HEADER_FILE) || strcmp(__FILE__, SOURCE_FILE);
+}
+''')
+        flags = ['-DHEADER_FILE='+json.dumps(str(header)), '-DSOURCE_FILE='+json.dumps(str(source))]
+        self.analyze(source, extra=['--prepare', *flags])
+        run(self.compile_prepared())
+
+    def test_prepare_duplicate_basenames_and_per_unit_flags(self):
+        self.source('a/types.pph', 'typedef struct A {} enum { one } A;\n')
+        self.source('b/types.pph', 'typedef struct B {} enum { two } B;\n')
+        self.source('a/same.ppc', '#include "types.pph"\nstatic int helper(void){return VALUE;}\nint first(void){return helper();}\n')
+        self.source('b/same.ppc', '#include "types.pph"\nstatic int helper(void){return VALUE;}\nint second(void){return helper();}\n')
+        self.source('main.c', 'int first(void); int second(void); int main(void){return first()!=3 || second()!=7;}\n')
+        project = self.source('project.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+            dict(file='same.ppc', directory='a', arguments=['-DVALUE=3']),
+            dict(file='same.ppc', directory='b', arguments=['-DVALUE=7']), dict(file='main.c')])))
+        self.analyze(extra=['--project', project, '--prepare'])
+        prep = self.report()['preparation']
+        self.assertEqual(3, len({u['file'] for u in prep['units']}))
+        self.assertEqual(5, len({f['prepared_file'] for f in prep['files']}))
+        run(self.compile_prepared())
+
+    def test_prepare_forced_include(self):
+        self.source('forced.pph', 'typedef struct Forced {} enum { first } Forced;\n')
+        self.source('forced.ppc', 'Forced + { second }; int main(void){return get_spec_size(Forced)!=3;}\n')
+        project = self.source('forced.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+            dict(file='forced.ppc', arguments=['-include', 'forced.pph'])])))
+        self.analyze(extra=['--project', project, '--prepare'])
+        run(self.compile_prepared())
+
+    def test_prepare_crlf_multiline_and_nested_comments(self):
+        source = self.source('comments.ppc', '')
+        source.write_bytes(b'typedef struct Item {} enum { /* already commented */ first, \\\r\nsecond } Item;\r\n'
+                           b'int main(void){return get_spec_size(Item)!=3;}\r\n')
+        before = source.read_bytes()
+        self.analyze(source, extra=['--prepare'])
+        run(self.compile_prepared())
+        self.assertEqual(before, source.read_bytes())
+        text = (self.output/self.mapping()['units'][0]['planned_file']).read_text()
+        self.assertIn('[ppc-close-src: continuation]', text)
+        self.assertIn('/* already commented */', text)
+
+    def test_prepare_cmake_and_make_builds_and_regenerates(self):
+        files, _ = self.prepare_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        build = self.root/'cmake build'
+        run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler))
+        run(options.cmake, '--build', build)
+        self.assertEqual('prepared fixture OK\n', run(build/'program').stdout)
+        run('make', '-C', self.output)
+        program = run('make', '-s', '-C', self.output, 'ppc-prepared-print-program').stdout.strip()
+        self.assertEqual('prepared fixture OK\n', run((self.output/program).resolve()).stdout)
+        self.analyze(*files, extra=['--prepare'])
+        run(options.cmake, '--build', build)
+        run('make', '-C', self.output)
+        run((self.output/program).resolve())
+        self.assertTrue(all(not p.is_dir() for p in self.output.iterdir()))
+
+    def test_prepare_cpp_payload_paths_are_literal_in_make_and_cmake(self):
+        self.output = self.root/"prepared space'"
+        source = self.source("source $(literal)/literal.ppc", 'struct Kind {} enum { one };\n'
+            'int strcmp(const char*,const char*); int main(void){return strcmp(MESSAGE,"literal $() quote\'");}\n')
+        self.analyze(source, extra=['--prepare', '-DMESSAGE="literal $() quote\'"'])
+        run('make', '-C', self.output)
+        program = run('make', '-s', '-C', self.output, 'ppc-prepared-print-program').stdout.strip()
+        run((self.output/program).resolve())
+        build = self.root/'literal-build'
+        run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler))
+        run(options.cmake, '--build', build)
+        run(build/'program')
+        self.assertFalse((self.root/'literal').exists())
+        intact = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        self.output = self.root/"prepared $(literal)"
+        result = self.analyze(source, extra=['--prepare'], expected=2)
+        self.assertIn('paths must not contain $', result.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(intact, {p.name: p.read_bytes() for p in (self.root/"prepared space'").iterdir()})
+
+    def test_prepare_rejects_macro_mismatch_and_unsupported_shapes(self):
+        good = self.source('good.ppc', 'struct Good {} enum { one };\n')
+        self.analyze(good)
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        for text in [
+                'struct Array {} case { int a[3]; };\n',
+                'struct Opaque; int f<struct Opaque *x>(void);\n',
+                '#if 0\nstruct Macro {} enum { one };\n#endif\n#define DECL struct Macro {} enum { one };\nDECL\n',
+                'struct Good {} enum {\n#define OTHER 1\none };\n',
+                '#define HEADER "none.h"\n#if 0\n#include HEADER\n#endif\nstruct Good {} enum { one };\n',
+                'struct Good {} enum { one };\nint main(void){return nonexistent;}\n',
+                'struct Good {} enum { one };\nchar *file = __BASE_FILE__;\n']:
+            source = self.source('unsupported.ppc', text)
+            supplied = [source, good] if 'Opaque' in text else [source]
+            # The opaque tag is associated with an actual selected definition.
+            if 'Opaque' in text:
+                good.write_text('struct Opaque {} enum { one };\n')
+            self.analyze(*supplied, extra=['--prepare'], expected=2)
+            self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
+    def test_prepare_project_can_be_analyzed_again(self):
+        files, _ = self.prepare_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        other = self.root/'reanalyzed'
+        run(sys.executable, self.tool, '--project', self.output/'prepared-project.json', '--out', other)
+        report = json.loads((other/'report.json').read_text())
+        self.assertEqual(2, report['summary']['already-closed'])
+
+    def test_prepare_static_tables_with_existing_llvm_pass(self):
+        env = dict(os.environ)
+        paths = {}
+        for key, command in [('AS', 'llvm-as'), ('OPT', 'opt'), ('LINK', 'llvm-link'), ('LLC', 'llc')]:
+            path = env.get('PPCHIBICC_LLVM_'+key) or shutil.which(command)
+            if not path or not Path(path).is_file():
+                self.skipTest('matching LLVM tools are not installed')
+            paths[key] = path
+        majors = [re.search(r'LLVM version (\d+)\.', run(path, '--version').stdout) for path in paths.values()]
+        if any(m is None for m in majors) or len({m[1] for m in majors}) != 1 or int(majors[0][1]) < 19:
+            self.skipTest('matching LLVM 19+ tools are required')
+        env.update({'PPCHIBICC_LLVM_'+key: path for key, path in paths.items()})
+        files, _ = self.prepare_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        exe = self.compile_prepared('llvm-static', ['--closed-program', '-O2'], env)
+        self.assertEqual('prepared fixture OK\n', run(exe).stdout)
+        report = json.loads(Path(str(exe)+'.closed.json').read_text())
+        self.assertEqual(['choose', 'read_value'], report['selected_families'])
+        self.assertTrue(report['optimization_applied'])
+        build = self.root/'closed cmake'
+        run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler),
+            '-DPPC_PREPARED_CLOSED=ON', env=env)
+        run(options.cmake, '--build', build, env=env)
+        run(build/'program')
 
     def test_one_file_scalar_case_and_enum(self):
         source = self.source('main.ppc', '''
@@ -301,6 +533,8 @@ void function(void) { struct Local {} enum { one }; }
         run(executable)
         self.analyze(extra=['--project', example/'project.json'])
         self.assertEqual(2, self.report()['summary']['candidate'])
+        self.analyze(extra=['--project', example/'project.json', '--prepare'])
+        run(self.compile_prepared('example-prepared'))
 
     def test_installed_tool_and_compiler_can_be_relocated(self):
         if options.build_dir is None:
@@ -310,8 +544,9 @@ void function(void) { struct Local {} enum { one }; }
         prefix.rename(moved)
         source = self.source('installed.ppc', 'struct Installed {} enum { one };\n')
         self.analyze(source, tool=moved/'bin/ppc-close-src', compiler=False,
-                     extra=['--compiler', moved/'bin/ppchibicc'])
+                     extra=['--compiler', moved/'bin/ppchibicc', '--prepare'])
         self.assertEqual('candidate', self.report()['generalizations'][0]['status'])
+        self.assertEqual('prepared', self.report()['stage'])
 
 
 if __name__ == '__main__':

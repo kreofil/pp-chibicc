@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyze source-level PPC closure without rewriting the input project."""
+"""Analyze PPC source closure and optionally prepare a separate closed project."""
 import argparse
 from bisect import bisect_right
 from dataclasses import dataclass, field
@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -161,7 +162,7 @@ def invoke(compiler, unit, action):
     return process.stdout
 
 
-def dependencies(text, directory):
+def dependencies(text, directory, with_names=False):
     # ppchibicc's -M quotes spaces/# with backslashes and dollars as $$.
     text = text.replace('\\\n', '')
     colon = None
@@ -191,7 +192,8 @@ def dependencies(text, directory):
         i += 1
     if word:
         words.append(''.join(word))
-    return list(dict.fromkeys((Path(directory)/x).resolve() for x in words))
+    entries = [((Path(directory)/x).resolve(), x) for x in words]
+    return entries if with_names else list(dict.fromkeys(path for path, _ in entries))
 
 
 @dataclass
@@ -202,7 +204,7 @@ class Token:
     line: int
 
 
-def tokenize(text, raw=False):
+def tokenize(text, raw=False, directives=None):
     original, positions, line_starts = text, None, [0]
     if raw:
         # C removes escaped newlines before recognizing comments/directives.
@@ -231,6 +233,9 @@ def tokenize(text, raw=False):
                 if not text[i:end].rstrip('\n').endswith('\\'):
                     break
             line += text[i:end].count('\n')
+            if directives is not None:
+                directives.append(dict(start=positions[i], end=positions[end-1]+1,
+                                       text=text[i:end]))
             i, bol = end, True
             continue
         match = TOKEN.match(text, i)
@@ -483,7 +488,8 @@ def standard_header(path, compiler):
 def observe(compiler, units, output):
     all_files, observations, artifacts = {}, [], {}
     for unit in units:
-        paths = dependencies(invoke(compiler, unit, '-M'), unit['directory'])
+        dependency_text = invoke(compiler, unit, '-M')
+        paths = dependencies(dependency_text, unit['directory'])
         if Path(unit['file']) not in paths:
             raise AnalysisError('dependency output omits the translation unit: '+unit['file'])
         before = {path: path.read_bytes() for path in paths}
@@ -515,6 +521,8 @@ def observe(compiler, units, output):
             observations.append((unit['id'], declaration, aliases))
         unit['sha256'] = digest(before[Path(unit['file'])])
         unit['dependencies'] = [str(path) for path in paths]
+        unit['dependency_names'] = {str(path): list(dict.fromkeys(name for p, name in
+            dependencies(dependency_text, unit['directory'], with_names=True) if p == path)) for path in paths}
         unit['preprocessed_sha256'] = digest(text.encode())
         unit['token_count'] = len(tokens)
         artifacts[unit['preprocessed_file']] = text.encode()
@@ -617,6 +625,9 @@ def analyze(observations):
                 closed_views.append(names)
             locations.append(dict(unit=unit, extension=declaration.extension, closed=declaration.closed,
                                   preprocessed_line=declaration.tokens[0].line, origin=declaration.origin,
+                                  preprocessed_start=declaration.tokens[0].start,
+                                  preprocessed_end=declaration.tokens[-1].end,
+                                  aliases=declaration.aliases, common=declaration.common,
                                   members=parsed,
                                   tokens=[x.value for x in declaration.tokens]))
         if closed_views:
@@ -646,6 +657,327 @@ def analyze(observations):
                      dependencies_need_review=bool(reasons))
         result.append(group)
     return result, diagnostics
+
+
+def edit_text(text, edits):
+    """Apply nonoverlapping character ranges and return their new locations."""
+    pieces, position, size, locations = [], 0, 0, []
+    for start, end, replacement, detail in sorted(edits, key=lambda x: x[0]):
+        if start < position or end < start or end > len(text):
+            raise AnalysisError('overlapping or invalid source edits')
+        pieces.append(text[position:start])
+        size += start-position
+        beginning = size
+        pieces.append(replacement)
+        size += len(replacement)
+        if detail is not None:
+            locations.append(dict(detail, prepared_start=beginning, prepared_end=size))
+        position = end
+    pieces.append(text[position:])
+    return ''.join(pieces), locations
+
+
+def closed_definition(group):
+    definition = next(o for o in group['observations'] if not o['extension'])
+    common = ' '.join(definition['common'])
+    if group['kind'] == 'enum':
+        body = ', '.join(x['name'] for x in group['proposed_indices'][1:])
+    else:
+        items = {}
+        for observation in group['observations']:
+            for item in observation['members']:
+                items.setdefault((item['default'], item['name']), item)
+        ordered = [items[(True, x['name'])] if x['index'] == 0 else items[(False, x['name'])]
+                   for x in group['proposed_indices'] if x['index'] or (True, x['name']) in items]
+        body = '\n'.join('  '+('default ' if item['default'] else '')+' '.join(item['spelling'])+';'
+                         for item in ordered)
+    return 'struct '+group['name']+' { '+common+' } '+group['kind']+' {\n'+body+'\n} const;'
+
+
+def include_directive(directive):
+    tokens = tokenize(directive['text'][1:])
+    if not tokens:
+        return '', None, False
+    name = tokens[0].value
+    if name != 'include':
+        return name, None, False
+    operands = [x.value for x in tokens[1:]]
+    if len(operands) == 1 and operands[0].startswith('"') and operands[0].endswith('"'):
+        return name, operands[0][1:-1], True
+    if len(operands) >= 2 and operands[0] == '<' and operands[-1] == '>':
+        return name, ''.join(operands[1:-1]), False
+    raise AnalysisError('preparation requires literal project #include directives')
+
+
+def search_directories(compiler, unit):
+    before, after, i = [], [], 0
+    args = unit['arguments']
+    while i < len(args):
+        arg = args[i]
+        if arg in ('-I', '-idirafter'):
+            i += 1
+            (before if arg == '-I' else after).append((Path(unit['directory'])/args[i]).resolve())
+        elif arg.startswith('-I'):
+            before.append((Path(unit['directory'])/arg[2:]).resolve())
+        elif arg in ('-D', '-U', '-include'):
+            i += 1
+        i += 1
+    return before+[compiler.parent.parent/'include', Path('/usr/local/include'),
+                   Path('/usr/include/x86_64-linux-gnu'), Path('/usr/include')]+after
+
+
+def resolve_header(filename, directories, local=None):
+    path = Path(filename)
+    if path.is_absolute():
+        return path.resolve() if path.is_file() else None
+    for directory in ([local] if local is not None else [])+directories:
+        candidate = directory/path
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def prepared_arguments(compiler, unit, copies):
+    result, i = [], 0
+    args, cwd = unit['arguments'], Path(unit['directory'])
+    directories = search_directories(compiler, unit)
+    while i < len(args):
+        arg = args[i]
+        if arg in ('-I', '-idirafter'):
+            i += 1
+            result += [arg, str((cwd/args[i]).resolve())]
+        elif arg.startswith('-I'):
+            result.append('-I'+str((cwd/arg[2:]).resolve()))
+        elif arg == '-include':
+            i += 1
+            path = resolve_header(args[i], directories, cwd)
+            if path is None or str(path) not in unit['dependencies']:
+                raise AnalysisError('forced include cannot be mapped: '+args[i])
+            result += ['-include', copies.get(path, str(path))]
+        else:
+            result.append(arg)
+        i += 1
+    return result
+
+
+def moved_comment(text, group, destination):
+    lines = []
+    for line in text.splitlines():
+        # Backslash-newline removal happens before recognition of // comments.
+        if line.rstrip().endswith('\\'):
+            line += ' [ppc-close-src: continuation]'
+        lines.append('//| '+line)
+    return ('\n// ppc-close-src: '+group+' moved to '+destination+'\n'+
+            '\n'.join(lines)+'\n')
+
+
+def cmake_literal(value):
+    delimiter = '='
+    while ']'+delimiter+']' in value:
+        delimiter += '='
+    return '['+delimiter+'['+value+']'+delimiter+']'
+
+
+def make_literal(value):
+    return value.replace('$', '$$').replace('#', '\\#')
+
+
+def build_files(compiler, target, output, units):
+    # CMake's Unix Makefiles generator expands $() in source/compiler paths
+    # even when the CMake input used a bracket argument. Refuse such projects
+    # rather than generating a build that silently names a different file.
+    if '$' in str(output) or '$' in str(compiler):
+        raise AnalysisError('prepared output/compiler paths must not contain $ (CMake Makefiles restriction)')
+    for value in [str(output), str(compiler)]+[x for unit in units for x in unit['arguments']]:
+        if any(marker in value for marker in ('\n', '\r', ';', '$<')):
+            raise AnalysisError('build fragments do not support newlines, semicolons or CMake generator expressions in paths/options')
+    cmake = ['# Generated by ppc-close-src; include before add_executable.',
+             'set(PPC_PREPARED_SOURCES)', 'set(_ppc_root "${CMAKE_CURRENT_LIST_DIR}")']
+    make = ['# Generated by ppc-close-src; run Make in this directory.',
+            'PPC_PREPARED_CC := '+make_literal(shlex.quote(str(compiler))),
+            'PPC_PREPARED_CFLAGS ?=', 'PPC_PREPARED_LDFLAGS ?=', 'PPC_PREPARED_LDLIBS ?=',
+            'PPC_PREPARED_BUILD_DIR ?= ../build-prepared-'+digest(str(output).encode())[:12],
+            'PPC_PREPARED_PROGRAM := $(PPC_PREPARED_BUILD_DIR)/'+target]
+    names, objects = [], []
+    for unit in units:
+        filename = unit['file']
+        obj = Path(filename).stem+'.o'
+        names.append(filename)
+        objects.append('$(PPC_PREPARED_BUILD_DIR)/'+obj)
+        cmake += ['set(_ppc_source "${_ppc_root}/'+filename+'")',
+                  'list(APPEND PPC_PREPARED_SOURCES "${_ppc_source}")',
+                  'set_source_files_properties("${_ppc_source}" PROPERTIES LANGUAGE C)',
+                  'set_property(SOURCE "${_ppc_source}" APPEND PROPERTY COMPILE_OPTIONS "-I${_ppc_root}"'+
+                      ''.join(' '+cmake_literal(flag) for flag in unit['arguments'])+')']
+        flags = ' '.join(shlex.quote(flag) for flag in unit['arguments'])
+        make += ['PPC_PREPARED_FLAGS_'+unit['id']+' := '+make_literal(flags)]
+    make += ['PPC_PREPARED_SOURCES := '+' '.join(names),
+             'PPC_PREPARED_OBJECTS := '+' '.join(objects),
+             '.PHONY: ppc-prepared-all ppc-prepared-print-program',
+             'ppc-prepared-all: $(PPC_PREPARED_PROGRAM)',
+             '$(PPC_PREPARED_PROGRAM): $(PPC_PREPARED_OBJECTS)',
+             '\t$(PPC_PREPARED_CC) $(PPC_PREPARED_CFLAGS) $(PPC_PREPARED_LDFLAGS) $^ $(PPC_PREPARED_LDLIBS) -o "$@"',
+             '$(PPC_PREPARED_BUILD_DIR):', '\tmkdir -p "$@"',
+             'ppc-prepared-print-program:', '\t@printf \'%s\\n\' "$(PPC_PREPARED_PROGRAM)"']
+    for unit, obj in zip(units, objects):
+        make += [obj+': '+unit['file']+' $(wildcard *.h *.pph *.inc) | $(PPC_PREPARED_BUILD_DIR)',
+                 '\t$(PPC_PREPARED_CC) $(PPC_PREPARED_FLAGS_'+unit['id']+') $(PPC_PREPARED_CFLAGS) -MMD -MP -MF "$(@:.o=.d)" -MT "$@" -c "$<" -o "$@"']
+    make.append('-include $(PPC_PREPARED_OBJECTS:.o=.d)')
+    standalone = '''cmake_minimum_required(VERSION 3.16)
+project('''+target+''' LANGUAGES C)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+  message(FATAL_ERROR "Use a separate build directory")
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
+add_executable('''+target+''' ${PPC_PREPARED_SOURCES})
+option(PPC_PREPARED_CLOSED "Build static handler tables with ppchibicc" OFF)
+if(PPC_PREPARED_CLOSED)
+  target_compile_options('''+target+''' PRIVATE --closed-program)
+  target_link_options('''+target+''' PRIVATE --closed-program -O2)
+endif()
+'''
+    return {'sources.cmake': ('\n'.join(cmake)+'\n').encode(),
+            'sources.mk': ('\n'.join(make)+'\n').encode(),
+            'CMakeLists.txt': standalone.encode(),
+            'Makefile': b'.DEFAULT_GOAL := all\ninclude sources.mk\n.PHONY: all\nall: ppc-prepared-all\n'}
+
+
+def prepare(compiler, target, output, units, files, groups, diagnostics, artifacts):
+    blocked = [g['name'] for g in groups if g['status'] == 'blocked']
+    if blocked or any(d['severity'] == 'error' for d in diagnostics):
+        raise AnalysisError('preparation requires resolved enum/case declarations; review analysis: '+', '.join(blocked))
+    selected = [g for g in groups if g['status'] == 'candidate']
+    canonical, headers = {}, {}
+    for group in selected:
+        name = 'ppc_closed_'+digest(group['name'].encode())[:16]+'.pph'
+        canonical[group['name']] = closed_definition(group)
+        guard = 'PPC_CLOSE_SRC_'+digest(group['name'].encode()).upper()
+        artifacts[name] = ('// Generated closed definition of '+group['name']+'\n#ifndef '+guard+
+                           '\n#define '+guard+'\n'+canonical[group['name']]+'\n#endif\n').encode()
+        headers[group['name']] = name
+    copied, moves, includes, prepared_units = [], [], [], []
+    expected = {}
+    for unit in units:
+        original_pp = artifacts[unit['preprocessed_file']].decode()
+        pp_edits = []
+        physical = {}
+        for group in selected:
+            observations = [o for o in group['observations'] if o['unit'] == unit['id']]
+            definitions = [o for o in observations if not o['extension']]
+            if len(definitions) > 1:
+                raise AnalysisError('preparation cannot merge repeated definitions in one unit: '+group['name'])
+            if not definitions:
+                tokens = [t.value for t in tokenize(original_pp)]
+                if observations or any(tokens[i:i+2] == ['struct', group['name']] for i in range(len(tokens)-1)):
+                    raise AnalysisError('preparation of opaque views is not supported yet: '+group['name'])
+            for observation in observations:
+                origin = observation['origin']
+                if origin is None:
+                    raise AnalysisError('missing physical source range for '+group['name'])
+                alias = ''.join(' typedef struct '+group['name']+' '+a+';' for a in observation['aliases'])
+                replacement = '' if observation['extension'] else canonical[group['name']]+alias
+                pp_edits.append((observation['preprocessed_start'], observation['preprocessed_end'], replacement, None))
+                physical.setdefault(Path(origin['file']), []).append((group, observation, alias))
+        expected[unit['id']] = edit_text(original_pp, pp_edits)[0]
+        project = [Path(path) for path in unit['dependencies']
+                   if not files[Path(path)]['system'] or path == unit['file']]
+        copies = {}
+        for path in project:
+            displays = unit['dependency_names'][str(path)]
+            if len(displays) != 1:
+                raise AnalysisError('header has multiple source-name spellings; review its includes: '+str(path))
+            stem = re.sub(r'[^A-Za-z0-9_-]', '_', path.stem)[:60]
+            copies[path] = (unit['planned_file'] if str(path) == unit['file'] else
+                            stem+'__'+digest(str(path).encode())[:12]+'__'+unit['id']+(path.suffix or '.inc'))
+        for path in project:
+            data = path.read_bytes()
+            if digest(data) != files[path]['sha256']:
+                raise AnalysisError('input changed before preparation: '+str(path))
+            text = data.decode('utf-8')
+            directives = []
+            raw_tokens = tokenize(text, raw=True, directives=directives)
+            values = [t.value for t in raw_tokens]
+            for directive in directives:
+                values += [t.value for t in tokenize(directive['text'][1:])]
+            sensitive = {'__BASE_FILE__', '__TIMESTAMP__', '__DATE__', '__TIME__', 'asm', '__asm', '__asm__'}
+            if sensitive & set(values):
+                raise AnalysisError('file/time-sensitive macros or inline assembly need preparation support: '+str(path))
+            for i, flag in enumerate(unit['arguments']):
+                definition = (unit['arguments'][i+1] if flag == '-D' else flag[2:]) if flag.startswith('-D') else ''
+                if sensitive & {t.value for t in tokenize(definition)}:
+                    raise AnalysisError('time/file-sensitive macro in compilation arguments')
+            display = unit['dependency_names'][str(path)][0]
+            edits = []
+            for group, observation, alias in physical.get(path, []):
+                origin = observation['origin']
+                if any(origin['start'] <= d['start'] < origin['end'] for d in directives):
+                    raise AnalysisError('preprocessor directives inside a moved declaration need review: '+str(path))
+                disabled = moved_comment(text[origin['start']:origin['end']], group['name'], headers[group['name']])
+                active = '' if observation['extension'] else '#include "'+headers[group['name']]+'"\n'+alias+'\n'
+                replacement = disabled+active+'#line '+str(origin['end_line'])+' '+json.dumps(display, ensure_ascii=False)+'\n'
+                detail = dict(kind='extension' if observation['extension'] else 'definition', type=group['name'],
+                              unit=unit['id'], original=origin, prepared_file=copies[path], header=headers[group['name']])
+                edits.append((origin['start'], origin['end'], replacement, detail))
+            for directive in directives:
+                kind, filename, quoted = include_directive(directive)
+                if kind == 'line' or kind.isdigit() or kind == 'include_next':
+                    raise AnalysisError('custom line markers/include_next need preparation support: '+str(path))
+                if kind != 'include':
+                    continue
+                resolved = resolve_header(filename, search_directories(compiler, unit), path.parent if quoted else None)
+                if resolved in copies:
+                    if any(start <= directive['start'] < end for start, end, _, _ in edits):
+                        raise AnalysisError('include overlaps a moved definition')
+                    new = '#include "'+copies[resolved]+'"\n#line '+str(text.count('\n', 0, directive['end'])+1)+' '+json.dumps(display, ensure_ascii=False)+'\n'
+                    edits.append((directive['start'], directive['end'], new, None))
+                    includes.append(dict(unit=unit['id'], file=str(path), original=filename,
+                                         resolved=str(resolved), prepared=copies[resolved]))
+            rendered, locations = edit_text(text, edits)
+            prefix = '#line 1 '+json.dumps(display, ensure_ascii=False)+'\n'
+            rendered = prefix+rendered
+            for location in locations:
+                location['prepared_start'] += len(prefix)
+                location['prepared_end'] += len(prefix)
+                location['prepared_line'] = rendered.count('\n', 0, location['prepared_start'])+1
+            moves += locations
+            artifacts[copies[path]] = rendered.encode()
+            copied.append(dict(unit=unit['id'], original=str(path), prepared_file=copies[path],
+                               original_sha256=digest(data), prepared_sha256=digest(artifacts[copies[path]])))
+        prepared_units.append(dict(id=unit['id'], file=unit['planned_file'], directory='.',
+                                   arguments=prepared_arguments(compiler, unit, copies)))
+    artifacts.update(build_files(compiler, target, output, prepared_units))
+    project = dict(schema=PROJECT_SCHEMA, compiler=str(compiler), target=target,
+                   output='../'+output.name+'-analysis',
+                   units=[{key: value for key, value in unit.items() if key != 'id'} for unit in prepared_units])
+    artifacts['prepared-project.json'] = (json.dumps(project, ensure_ascii=False, indent=2)+'\n').encode()
+    with tempfile.TemporaryDirectory(prefix='ppc-source-prepare-') as directory:
+        work = Path(directory)
+        for name, data in artifacts.items():
+            (work/name).write_bytes(data)
+        for unit in prepared_units:
+            check = dict(unit, directory=str(work), source_argument=unit['file'])
+            for path in dependencies(invoke(compiler, check, '-M'), work):
+                if work not in path.parents and not standard_header(path, compiler):
+                    raise AnalysisError('prepared source still depends on an uncopied project file: '+str(path))
+            actual = invoke(compiler, check, '-E')
+            left = [t.value for t in tokenize(expected[unit['id']])]
+            right = [t.value for t in tokenize(actual)]
+            if left != right:
+                at = next((i for i, pair in enumerate(zip(left, right)) if pair[0] != pair[1]), min(len(left), len(right)))
+                raise AnalysisError('prepared preprocessing differs beyond planned closure in '+unit['file']+
+                                    ' near '+str(left[at:at+6])+' / '+str(right[at:at+6]))
+            process = subprocess.run([str(compiler), *unit['arguments'], '-S', unit['file'],
+                                      '-o', str(work/(unit['id']+'.s'))], cwd=work, text=True,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            if process.returncode:
+                raise AnalysisError('prepared unit did not compile: '+unit['file']+'\n'+process.stderr)
+            unit['validated_preprocessed_sha256'] = digest(actual.encode())
+    for path, record in files.items():
+        if digest(path.read_bytes()) != record['sha256']:
+            raise AnalysisError('input changed while preparing: '+str(path))
+    return dict(closed_types=list(headers), type_headers=headers, units=prepared_units,
+                files=copied, moves=moves, includes=includes,
+                validation='whole-preprocessed-token-comparison-and-native-assembly')
 
 
 def publish(output, artifacts):
@@ -690,6 +1022,7 @@ def main():
     parser.add_argument('--project', type=Path)
     parser.add_argument('--out', type=Path)
     parser.add_argument('--compiler')
+    parser.add_argument('--prepare', action='store_true', help='emit and validate a separate project for supported enum/case types')
     parser.add_argument('-I', dest='include', action='append', default=[])
     parser.add_argument('-D', dest='define', action='append', default=[])
     parser.add_argument('-U', dest='undefine', action='append', default=[])
@@ -698,6 +1031,7 @@ def main():
         compiler, target, output, units = inputs(args)
         files, observations, artifacts = observe(compiler, units, output)
         generalizations, diagnostics = analyze(observations)
+        preparation = prepare(compiler, target, output, units, files, generalizations, diagnostics, artifacts) if args.prepare else None
         source_map = dict(schema=MAP_SCHEMA, stage='analysis', target=target, units=units,
                           files=list(files.values()), source_root_rewritten=False)
         report = dict(schema=REPORT_SCHEMA, stage='analysis', target=target,
@@ -709,13 +1043,16 @@ def main():
                       generalizations=generalizations, diagnostics=diagnostics,
                       summary={status: sum(g['status'] == status for g in generalizations)
                                for status in ('candidate', 'already-closed', 'blocked')})
+        if preparation is not None:
+            report.update(stage='prepared', preparation=preparation)
+            source_map.update(stage='prepared', preparation=preparation)
         for name, data in [('report.json', report), ('source-map.json', source_map)]:
             artifacts[name] = (json.dumps(data, ensure_ascii=False, indent=2)+'\n').encode()
         publish(output, artifacts)
-        print('PPC source analysis: '+str(len(units))+' units; '+', '.join(
+        print('PPC source '+('preparation' if args.prepare else 'analysis')+': '+str(len(units))+' units; '+', '.join(
             str(value)+' '+key for key, value in report['summary'].items())+'; '+str(output/'report.json'))
         return 1 if any(d['severity'] == 'error' for d in diagnostics) else 0
-    except (AnalysisError, OSError, UnicodeError, ValueError) as error:
+    except (AnalysisError, OSError, UnicodeError, ValueError, subprocess.TimeoutExpired) as error:
         print('ppc-close-src: '+str(error), file=sys.stderr)
         return 2
 
