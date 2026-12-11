@@ -112,6 +112,152 @@ int from_extra(void) {
                  for name in ('main.ppc', 'extra.ppc', 'types.pph')}
         return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
 
+    def prepare_recursive_fixture(self):
+        example = options.source_dir/'examples/source-close/recursive-types'
+        paths = {name: self.source('recursive/'+name, (example/name).read_text())
+                 for name in ('main.ppc', 'extra.ppc', 'types.pph')}
+        return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
+
+    def test_prepare_recursive_graph_and_isolation(self):
+        files, header = self.prepare_recursive_fixture()
+        before = {path: path.read_bytes() for path in [*files, header]}
+        original = self.root/'recursive-original'
+        run(options.compiler, *files, '-o', original)
+        self.assertEqual('recursive types OK\n', run(original).stdout)
+        self.analyze(*files, extra=['--prepare'])
+        graph = self.report()['generalizations'][0]['type_dependencies']
+        nodes = {node['name']: node for node in graph['nodes']}
+        self.assertEqual(['typedef Children'], nodes['struct Node']['value_requires'])
+        self.assertEqual(['typedef Node'], nodes['typedef NodePtr']['pointer_requires'])
+        self.assertEqual([], nodes['typedef NodePtr']['value_requires'])
+        self.assertEqual(2, len(graph['recursive_groups']))
+        tree = next(group for group in graph['recursive_groups'] if 'struct Node' in group['members'])
+        self.assertEqual(['struct Node', 'typedef Children', 'typedef Node', 'typedef NodePtr'], tree['members'])
+        self.assertEqual(tree['sha256'], nodes['struct Node']['recursive_group'])
+        self.assertTrue(all(len({view['sha256'] for view in node['views']}) == 1 for node in nodes.values()))
+        self.assertTrue(all(unit['array_bound_checks'] for unit in self.report()['preparation']['units']))
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        self.assertEqual(run(original).stdout, run(self.compile_prepared('recursive-native')).stdout)
+        other = self.root/'recursive-analysis'
+        run(sys.executable, self.tool, '--project', self.output/'prepared-project.json', '--out', other)
+        self.assertEqual(1, json.loads((other/'report.json').read_text())['summary']['already-closed'])
+        (self.root/'recursive').rename(self.root/'recursive-hidden')
+        self.assertEqual('recursive types OK\n', run(self.compile_prepared('recursive-isolated')).stdout)
+
+    def test_recursive_pointer_record_union_and_finite_value_cycles(self):
+        sources = [
+            '''struct Node { int value; struct Node *next; };
+struct Data {} case { struct Node item; struct Node *pointer; };
+int main(void){ struct Data.item x; x.item.value=7; x.item.next=&x.item; return x.item.next->value!=7; }
+''',
+            '''typedef union Item Item;
+union Item { long value; Item *next; };
+struct Data { Item *common; } case { Item item; };
+int main(void){ struct Data.item x; x.common=&x.item; x.item.value=9; return x.common->value!=9; }
+''',
+            '''typedef struct A A; typedef struct B B;
+struct B { A *parent; int value; };
+struct A { B child; };
+struct Data {} case { A item; };
+int main(void){ struct Data.item x; x.item.child.parent=&x.item; x.item.child.value=13; return x.item.child.parent->child.value!=13; }
+''',
+        ]
+        for i, text in enumerate(sources):
+            with self.subTest(i=i):
+                source = self.source('recursive-form.ppc', text)
+                self.analyze(source, extra=['--prepare'])
+                self.assertTrue(self.report()['generalizations'][0]['type_dependencies']['recursive_groups'])
+                run(self.compile_prepared('recursive-form-'+str(i)))
+
+    def test_by_value_recursion_is_rejected_even_with_pointer_edges(self):
+        for prefix in [
+            'struct A { struct A child; };',
+            'struct A { struct A child; struct A *next; };',
+            'struct A { struct A child[2]; };',
+            'struct A { struct B child; }; struct B { struct A parent; };',
+            'struct A { struct B child; }; struct B { struct C child; }; struct C { struct B child; struct A *back; };',
+            'typedef struct A A; typedef A Children[2]; struct A { Children child; A *back; };',
+        ]:
+            with self.subTest(prefix=prefix):
+                source = self.source('value-cycle.ppc', prefix+'\nstruct Data {} case { struct A item; };\n')
+                self.analyze(source)
+                group = self.report()['generalizations'][0]
+                self.assertEqual('blocked', group['status'])
+                self.assertIn('cyclic by-value C type dependency', str(group['reasons']))
+                before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+                self.analyze(source, extra=['--prepare'], expected=2)
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
+    def test_recursive_target_mismatch_propagates_from_external_dependency(self):
+        self.source('cycle-views.pph', '''typedef NUMBER Scalar;
+typedef struct Left Left; typedef struct Right Right;
+struct Left { Right *peer; };
+struct Right { Left *peer; Scalar value; };
+struct Data {} case { Left item; };
+''')
+        self.source('left.ppc', '#include "cycle-views.pph"\nint main(void){return 0;}\n')
+        self.source('right.ppc', '#include "cycle-views.pph"\n')
+        project = self.source('cycle-views.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+            dict(file='left.ppc', arguments=['-DNUMBER=int']), dict(file='right.ppc', arguments=['-DNUMBER=long'])])))
+        self.analyze(extra=['--project', project])
+        group = self.report()['generalizations'][0]
+        self.assertEqual('blocked', group['status'])
+        self.assertIn('differs between views: struct Left', str(group['reasons']))
+        self.assertIn('differs between views: typedef Scalar', str(group['reasons']))
+        self.assertEqual(2, len(group['type_dependencies']['recursive_groups']))
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        self.analyze(extra=['--project', project, '--prepare'], expected=2)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+        data = json.loads(project.read_text())
+        data['units'][1]['arguments'] = ['-DNUMBER=int']
+        project.write_text(json.dumps(data))
+        self.analyze(extra=['--project', project, '--prepare'])
+        run(self.compile_prepared())
+
+    def test_recursive_fingerprints_ignore_declaration_order_and_root(self):
+        aliases = 'typedef struct Left Left; typedef struct Right Right;\n'
+        left = 'struct Left { Right *peer; int value; };\n'
+        right = 'struct Right { Left *peer; int value; };\n'
+        one = 'struct One {} case { Left item; };\n'
+        two = 'struct Two {} case { Right item; };\n'
+        first = self.source('order-first.ppc', aliases+left+right+one+two+'int main(void){return 0;}\n')
+        second = self.source('order-second.ppc', aliases+right+left+two+one)
+        self.analyze(first, second, extra=['--prepare'])
+        graphs = [g['type_dependencies'] for g in self.report()['generalizations']]
+        self.assertEqual(graphs[0]['recursive_groups'][0]['sha256'], graphs[1]['recursive_groups'][0]['sha256'])
+        for graph in graphs:
+            self.assertTrue(all(len(node['views']) == 2 and len({v['sha256'] for v in node['views']}) == 1 for node in graph['nodes']))
+        run(self.compile_prepared())
+
+    def test_large_recursive_pointer_ring(self):
+        count = 1100
+        forward = ['struct N'+str(i)+';' for i in range(count)]
+        records = ['struct N'+str(i)+' { struct N'+str((i+1)%count)+' *next; };' for i in range(count)]
+        source = self.source('pointer-ring.ppc', '\n'.join(forward+records)+
+            '\nstruct Data {} case { struct N0 item; };\nint main(void){return 0;}\n')
+        self.analyze(source, extra=['--prepare'])
+        graph = self.report()['generalizations'][0]['type_dependencies']
+        self.assertEqual(count, len(graph['nodes']))
+        self.assertEqual(1, len(graph['recursive_groups']))
+        self.assertEqual(count, len(graph['recursive_groups'][0]['members']))
+        self.assertLess((self.output/'report.json').stat().st_size, 3_000_000)
+        run(self.compile_prepared())
+
+    def test_recursive_targets_must_be_complete_before_closure(self):
+        source = self.source('late-recursive.ppc', '''struct B;
+struct A { struct B *peer; };
+struct Data {} case { struct A item; };
+struct B { struct A *peer; };
+int main(void){return 0;}
+''')
+        run(options.compiler, source, '-o', self.root/'late-original')
+        self.analyze(source)
+        group = self.report()['generalizations'][0]
+        self.assertEqual('blocked', group['status'])
+        self.assertIn('not complete/visible at this site: struct B', str(group['reasons']))
+        self.analyze(source, extra=['--prepare'], expected=2)
+
     def test_prepare_fixed_arrays_typedefs_records_and_isolation(self):
         files, header = self.prepare_array_fixture()
         before = {path: path.read_bytes() for path in [*files, header]}
@@ -302,7 +448,7 @@ int main(void){ struct Point p = {3}; struct Value.pointer v; v.pointer = &p; re
     def test_named_type_graph_rejects_unsupported_bindings(self):
         for prefix, payload, reason in [
             ('struct Missing;', 'struct Missing *', 'not complete/visible'),
-            ('struct Loop { struct Loop *next; };', 'struct Loop', 'cyclic C type dependency'),
+            ('struct Loop { struct Loop next; };', 'struct Loop', 'cyclic by-value C type dependency'),
             ('struct Array { int x[]; };', 'struct Array', 'array bound needs a positive integer literal'),
             ('struct Bits { unsigned x:3; };', 'struct Bits', 'declarator needs semantic analysis'),
             ('struct Callback { int (*f)(void); };', 'struct Callback', 'unsupported case declarator'),
@@ -537,6 +683,20 @@ int main(void) {
                 if mode == 'closed':
                     report = json.loads(Path(str(exe)+'.closed.json').read_text())
                     self.assertEqual(['total'], report['selected_families'])
+                    self.assertTrue(report['optimization_applied'])
+
+    def test_prepare_recursive_types_with_llvm_and_static_tables(self):
+        env = self.llvm_environment()
+        files, _ = self.prepare_recursive_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        for mode, flags in [('O0', ['--backend=llvm', '-O0']), ('O2', ['--backend=llvm', '-O2']),
+                            ('closed', ['--closed-program', '-O2'])]:
+            with self.subTest(mode=mode):
+                exe = self.compile_prepared('recursive-'+mode, flags, env)
+                self.assertEqual('recursive types OK\n', run(exe).stdout)
+                if mode == 'closed':
+                    report = json.loads(Path(str(exe)+'.closed.json').read_text())
+                    self.assertEqual(['measure'], report['selected_families'])
                     self.assertTrue(report['optimization_applied'])
 
     def test_prepare_static_tables_with_existing_llvm_pass(self):

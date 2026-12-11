@@ -374,7 +374,8 @@ def members(kind, values):
             bounds, array_issues = fixed_array_bounds(declarator[j+1:])
             issues.extend(array_issues)
             result.append(dict(name=name, type=typename, default=is_default,
-                               spelling=base+declarator, references=references, array_bounds=bounds))
+                               spelling=base+declarator, references=references, array_bounds=bounds,
+                               indirect='*' in declarator[:j]))
         if is_default and len(split_groups(rest[i:], ',')) != 1:
             issues.append('default must describe one zero alternative')
     return result, issues
@@ -415,11 +416,12 @@ class CTypeIndex:
                     i += 1
             self.index(tokens[start:i])
 
-    def add(self, name, kind, tokens, references, issues, arrays=None):
+    def add(self, name, kind, tokens, references, issues, arrays=None, pointer_references=(), value_references=None):
         self.nodes.setdefault(name, []).append(dict(name=name, kind=kind,
             start=tokens[0].start, end=tokens[-1].end, line=tokens[0].line,
             tokens=[t.value for t in tokens], requires=sorted(set(references)), issues=issues,
-            arrays=arrays or []))
+            arrays=arrays or [], pointer_requires=sorted(set(pointer_references)),
+            value_requires=sorted(set(references if value_references is None else value_references))))
 
     def index(self, tokens):
         if not tokens:
@@ -439,6 +441,8 @@ class CTypeIndex:
                     return
                 fields, issues = members('case', values[body+1:end])
                 references = [ref for field in fields for ref in field['references']]
+                pointers = [ref for field in fields if field['indirect'] for ref in field['references']]
+                values_required = [ref for field in fields if not field['indirect'] for ref in field['references']]
                 arrays = [dict(member=field['name'], bounds=field['array_bounds']) for field in fields if field['array_bounds']]
                 if any(field['default'] for field in fields) or kind == 'enum':
                     issues.append('ordinary enum/default fields need semantic analysis')
@@ -447,11 +451,11 @@ class CTypeIndex:
                 if (typedef and alias is None) or (not typedef and tail != [';']):
                     issues.append('C record is coupled to unsupported declarators or attributes')
                 if tag:
-                    self.add(kind+' '+tag, 'record', tokens[head:end+1], references, issues, arrays)
+                    self.add(kind+' '+tag, 'record', tokens[head:end+1], references, issues, arrays, pointers, values_required)
                     if alias:
                         self.add('typedef '+alias, 'typedef', tokens, [kind+' '+tag], [])
                 elif alias:
-                    self.add('typedef '+alias, 'record', tokens, references, issues, arrays)
+                    self.add('typedef '+alias, 'record', tokens, references, issues, arrays, pointers, values_required)
                 return
         if typedef and values[-1] == ';':
             fields, issues = members('case', values[1:])
@@ -459,7 +463,8 @@ class CTypeIndex:
                 issues.append('multiple typedef declarators need semantic analysis')
             for field in fields:
                 arrays = [dict(bounds=field['array_bounds'])] if field['array_bounds'] else []
-                self.add('typedef '+field['name'], 'typedef', tokens, field['references'], issues, arrays)
+                self.add('typedef '+field['name'], 'typedef', tokens, field['references'], issues, arrays,
+                         field['references'] if field['indirect'] else [], [] if field['indirect'] else field['references'])
         elif values[-1] == ';':
             # An unsupported prefix such as _Alignas must not be dropped when
             # a referenced record is indexed. Bare forward declarations simply
@@ -470,25 +475,18 @@ class CTypeIndex:
                              ['C record prefix/attributes need semantic analysis'])
 
     def resolve(self, name, site):
-        # An iterative postorder traversal also handles long typedef chains
-        # without depending on Python's recursion limit.
-        pending, active, path, selected = [(name, False)], set(), [], {}
+        # Build a flat graph: recursive records must never become recursive
+        # Python containers in reports or depend on the Python recursion limit.
+        pending, graph = [name], {}
         while pending:
-            current, finish = pending.pop()
-            key = (current, site)
-            if key in self.cache:
+            current = pending.pop()
+            if current in graph:
                 continue
-            if finish:
-                node = selected[current]
-                children = [self.cache[(ref, site)] for ref in node['requires']]
-                signature = digest(json.dumps([node['tokens'], [(ref['name'], ref['sha256']) for ref in children]],
-                                              ensure_ascii=False, separators=(',', ':')).encode())
-                self.cache[key] = dict(node, sha256=signature, children=children)
-                active.remove(current)
-                path.pop()
+            if (current, site) in self.cache:
+                node = self.cache[(current, site)]
+                graph[current] = node
+                pending.extend(reversed(node['requires']))
                 continue
-            if current in active:
-                raise AnalysisError('cyclic C type dependency: '+' -> '.join(path+[current]))
             visible = [node for node in self.nodes.get(current, []) if node['end'] <= site]
             if not visible:
                 raise AnalysisError('C type is not complete/visible at this site: '+current)
@@ -497,37 +495,106 @@ class CTypeIndex:
                 raise AnalysisError(current+': '+'; '.join(node['issues']))
             if node['kind'] == 'record' and len(visible) != 1:
                 raise AnalysisError('repeated C record definitions need semantic analysis: '+current)
-            selected[current] = node
-            active.add(current)
-            path.append(current)
-            pending.append((current, True))
-            pending.extend((ref, False) for ref in reversed(node['requires']))
-        return self.cache[(name, site)]
+            graph[current] = node
+            pending.extend(reversed(node['requires']))
+        if (name, site) not in self.cache:
+            # Remove pointer edges when checking finite object layout. Merely
+            # finding a pointer somewhere in a cyclic component is insufficient:
+            # it might also contain a separate cycle entirely by value.
+            waiting = {key: len(node['value_requires']) for key, node in graph.items()}
+            parents = {key: [] for key in graph}
+            for key, node in graph.items():
+                for ref in node['value_requires']:
+                    parents[ref].append(key)
+            ready = [key for key in graph if waiting[key] == 0]
+            while ready:
+                current = ready.pop()
+                for parent in parents[current]:
+                    waiting[parent] -= 1
+                    if waiting[parent] == 0:
+                        ready.append(parent)
+            if any(waiting.values()):
+                raise AnalysisError('cyclic by-value C type dependency: '+', '.join(key for key in graph if waiting[key]))
+            components = c_type_components(graph)
+            component_ids = {key: i for i, component in enumerate(components) for key in component}
+            signatures = {}
+            for i in reversed(range(len(components))):
+                component = components[i]
+                description = []
+                for key in component:
+                    node = graph[key]
+                    edges = [(ref, ref in node['value_requires'], ref in node['pointer_requires'],
+                              signatures[ref] if component_ids[ref] != i else None) for ref in node['requires']]
+                    description.append((key, node['tokens'], edges))
+                signature = digest(json.dumps(description, ensure_ascii=False, separators=(',', ':')).encode())
+                recursive = len(component) > 1 or component[0] in graph[component[0]]['requires']
+                for key in component:
+                    signatures[key] = digest(json.dumps([signature, key], separators=(',', ':')).encode())
+                    self.cache[(key, site)] = dict(graph[key], sha256=signatures[key],
+                        recursive_group=signature if recursive else None,
+                        recursive_members=component if recursive else [])
+        return [self.cache[(key, site)] for key in graph]
+
+
+def c_type_components(graph):
+    """Iterative Kosaraju traversal; components are ordered before dependencies."""
+    seen, order = set(), []
+    for key in graph:
+        pending = [(key, False)]
+        while pending:
+            current, finish = pending.pop()
+            if finish:
+                order.append(current)
+            elif current not in seen:
+                seen.add(current)
+                pending.append((current, True))
+                pending.extend((ref, False) for ref in reversed(graph[current]['requires']) if ref not in seen)
+    reverse = {key: [] for key in graph}
+    for key, node in graph.items():
+        for ref in node['requires']:
+            reverse[ref].append(key)
+    assigned, result = set(), []
+    for key in reversed(order):
+        if key in assigned:
+            continue
+        pending, component = [key], []
+        while pending:
+            current = pending.pop()
+            if current in assigned:
+                continue
+            assigned.add(current)
+            component.append(current)
+            pending.extend(reverse[current])
+        result.append(sorted(component))
+    return result
 
 
 def type_dependencies(ordered, parsed_members, indexes):
     """Check original bindings and every planned inclusion site, across units."""
     roots = sorted({ref for _, _, fields in parsed_members for field in fields for ref in field.get('references', [])})
-    result, reasons, fingerprints, visited = {}, [], {}, set()
+    result, reasons, fingerprints, visited, recursive_groups = {}, [], {}, set(), {}
 
-    def record(node, unit):
-        pending = [node]
-        while pending:
-            node = pending.pop()
+    def record(nodes, unit):
+        for node in nodes:
             name = node['name']
             key = (unit, name, node['start'], node['sha256'])
             if key in visited:
                 continue
             visited.add(key)
+            if node['recursive_group']:
+                recursive_groups.setdefault(node['recursive_group'], dict(sha256=node['recursive_group'],
+                    members=node['recursive_members']))
             if name in fingerprints and fingerprints[name] != node['sha256']:
                 reasons.append('C type dependency differs between views: '+name)
             fingerprints.setdefault(name, node['sha256'])
             entry = result.setdefault(name, dict(name=name, kind=node['kind'], requires=node['requires'],
-                tokens=node['tokens'], sha256=node['sha256'], views=[], arrays=node['arrays']))
-            view = dict(unit=unit, preprocessed_line=node['line'], preprocessed_start=node['start'], sha256=node['sha256'])
+                tokens=node['tokens'], sha256=node['sha256'], views=[], arrays=node['arrays'],
+                pointer_requires=node['pointer_requires'], value_requires=node['value_requires'],
+                recursive_group=node['recursive_group']))
+            view = dict(unit=unit, preprocessed_line=node['line'], preprocessed_start=node['start'],
+                        sha256=node['sha256'], recursive_group=node['recursive_group'])
             if view not in entry['views']:
                 entry['views'].append(view)
-            pending.extend(reversed(node['children']))
 
     sites = [(unit, declaration, sorted({ref for field in fields for ref in field.get('references', [])}), 'original')
              for unit, declaration, fields in parsed_members]
@@ -538,7 +605,8 @@ def type_dependencies(ordered, parsed_members, indexes):
                 record(indexes[unit].resolve(ref, declaration.tokens[0].start), unit)
             except AnalysisError as error:
                 reasons.append(role+' in unit '+unit+': '+str(error))
-    return dict(policy='visible-before-every-definition', roots=roots, nodes=list(result.values())), list(dict.fromkeys(reasons))
+    return dict(policy='visible-before-every-definition', roots=roots, nodes=list(result.values()),
+                recursive_groups=list(recursive_groups.values())), list(dict.fromkeys(reasons))
 
 
 @dataclass

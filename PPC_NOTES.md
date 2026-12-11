@@ -19,7 +19,7 @@ validate the transformation before publication. Unresolved/opaque views, complex
 types, custom line directives, inline assembly and file/time-sensitive macros
 remain rejected. The existing --closed-program pass can build static handler
 tables from prepared sources; the separate static-state branch is not reused.
-50 integration tests cover analysis, preparation, separate native/LLVM linking,
+58 integration tests cover analysis, preparation, separate native/LLVM linking,
 build systems and input preservation. PPC registration ABI is unchanged.
 
 Source closure now supports ordinary C records and one-name typedef chains in
@@ -28,8 +28,8 @@ or typedef-anonymous structs/unions with simple fields. A per-unit C type graph
 checks original bindings and availability before every closed-definition site;
 transitive preprocessed fingerprints must agree across modules. Dependencies
 and per-view hashes/coordinates are included in reports. C definitions are
-not relocated. Late/unavailable types, differing dependencies, cycles (including
-recursive pointers), incomplete/PPC dependencies, ordinary enums and complex
+not relocated. Late/unavailable types, differing dependencies, by-value cycles,
+incomplete/PPC dependencies, ordinary enums and complex
 field/declarator/attribute forms remain blocked. A named-types multi-file example
 and native/LLVM O0/O2/closed tests exercise nested records, aliases, common/zero
 payloads, input preservation and unavailable/conflicting dependencies. Compiler
@@ -50,6 +50,21 @@ use preprocessed copies without replaying forced headers/macros. The fixed-array
 multi-file example runs natively, in LLVM O0/O2 and closed mode; tests cover
 isolation, macro/view mismatches, overflow/output preservation and CMake/Make.
 No compiler source or PPC ABI changes are needed for this utility extension.
+
+Source closure supports recursive ordinary C records through pointer edges,
+including typedef/pointer-array chains, mutual recursion and finite mixed
+value/pointer cycles. Edge kinds are retained in the C type graph; removing
+pointer edges must leave an acyclic value-layout graph. Iterative strongly
+connected component analysis fingerprints each full recursive group together
+with its external dependencies, independent of traversal root/declaration order.
+Reports retain flat nodes with value_requires/pointer_requires and group hashes;
+recursive_groups lists member names once per group. All reachable types still
+need complete definitions before each PPC definition; opaque/late/PPC targets
+remain blocked. Tests cover tree traversal, mutual links, typed pointer aliases,
+by-value cycles even inside pointer-linked components, external-type mismatches,
+source isolation, reanalysis, a 1100-node pointer ring and LLVM O0/O2/closed mode.
+The recursive-types multi-file example and CMake/Make instructions are included.
+Compiler source and the PPC ABI remain unchanged by this utility addition.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies
