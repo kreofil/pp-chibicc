@@ -292,6 +292,38 @@ def identifier(value):
     return bool(re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', value)) and value not in KEYWORDS
 
 
+def fixed_array_bounds(suffix):
+    """Accept literal fixed bounds without evaluating C expressions in Python."""
+    bounds, issues, i, count = [], [], 0, 1
+    while i < len(suffix) and suffix[i] == '[':
+        end = i+1
+        while end < len(suffix) and suffix[end] != ']':
+            end += 1
+        if end == len(suffix):
+            return bounds, ['unterminated array declarator']
+        expression = suffix[i+1:end]
+        literal = expression
+        while len(literal) >= 3 and literal[0] == '(' and literal[-1] == ')':
+            literal = literal[1:-1]
+        match = re.fullmatch(r'(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)'
+                             r'(?:[uU](?:[lL]|ll|LL)?|(?:[lL]|ll|LL)[uU]?)?',
+                             literal[0]) if len(literal) == 1 else None
+        if match is None:
+            issues.append('array bound needs a positive integer literal: '+' '.join(expression))
+        else:
+            digits = match[1]
+            base = 16 if digits.lower().startswith('0x') else 2 if digits.lower().startswith('0b') else 8 if digits.startswith('0') else 10
+            value = int(digits, base)
+            count *= value
+            if not 0 < value <= 2147483647 or not 0 < count <= 2147483647:
+                issues.append('array dimensions exceed the supported positive int range')
+            bounds.append(value)
+        i = end+1
+    if i != len(suffix):
+        issues.append('function/attributed declarator needs semantic analysis: '+' '.join(suffix[i:]))
+    return bounds, issues
+
+
 def members(kind, values):
     result, issues = [], []
     if kind == 'enum':
@@ -339,10 +371,10 @@ def members(kind, values):
                 continue
             name = declarator[j]
             typename = ' '.join(base+declarator[:j]+declarator[j+1:])
-            if j+1 != len(declarator):
-                issues.append('array/function/attributed declarator needs semantic analysis: '+name)
+            bounds, array_issues = fixed_array_bounds(declarator[j+1:])
+            issues.extend(array_issues)
             result.append(dict(name=name, type=typename, default=is_default,
-                               spelling=base+declarator, references=references))
+                               spelling=base+declarator, references=references, array_bounds=bounds))
         if is_default and len(split_groups(rest[i:], ',')) != 1:
             issues.append('default must describe one zero alternative')
     return result, issues
@@ -383,10 +415,11 @@ class CTypeIndex:
                     i += 1
             self.index(tokens[start:i])
 
-    def add(self, name, kind, tokens, references, issues):
+    def add(self, name, kind, tokens, references, issues, arrays=None):
         self.nodes.setdefault(name, []).append(dict(name=name, kind=kind,
             start=tokens[0].start, end=tokens[-1].end, line=tokens[0].line,
-            tokens=[t.value for t in tokens], requires=sorted(set(references)), issues=issues))
+            tokens=[t.value for t in tokens], requires=sorted(set(references)), issues=issues,
+            arrays=arrays or []))
 
     def index(self, tokens):
         if not tokens:
@@ -406,6 +439,7 @@ class CTypeIndex:
                     return
                 fields, issues = members('case', values[body+1:end])
                 references = [ref for field in fields for ref in field['references']]
+                arrays = [dict(member=field['name'], bounds=field['array_bounds']) for field in fields if field['array_bounds']]
                 if any(field['default'] for field in fields) or kind == 'enum':
                     issues.append('ordinary enum/default fields need semantic analysis')
                 tail = values[end+1:]
@@ -413,18 +447,19 @@ class CTypeIndex:
                 if (typedef and alias is None) or (not typedef and tail != [';']):
                     issues.append('C record is coupled to unsupported declarators or attributes')
                 if tag:
-                    self.add(kind+' '+tag, 'record', tokens[head:end+1], references, issues)
+                    self.add(kind+' '+tag, 'record', tokens[head:end+1], references, issues, arrays)
                     if alias:
                         self.add('typedef '+alias, 'typedef', tokens, [kind+' '+tag], [])
                 elif alias:
-                    self.add('typedef '+alias, 'record', tokens, references, issues)
+                    self.add('typedef '+alias, 'record', tokens, references, issues, arrays)
                 return
         if typedef and values[-1] == ';':
             fields, issues = members('case', values[1:])
             if len(fields) != 1:
                 issues.append('multiple typedef declarators need semantic analysis')
             for field in fields:
-                self.add('typedef '+field['name'], 'typedef', tokens, field['references'], issues)
+                arrays = [dict(bounds=field['array_bounds'])] if field['array_bounds'] else []
+                self.add('typedef '+field['name'], 'typedef', tokens, field['references'], issues, arrays)
         elif values[-1] == ';':
             # An unsupported prefix such as _Alignas must not be dropped when
             # a referenced record is indexed. Bare forward declarations simply
@@ -488,7 +523,7 @@ def type_dependencies(ordered, parsed_members, indexes):
                 reasons.append('C type dependency differs between views: '+name)
             fingerprints.setdefault(name, node['sha256'])
             entry = result.setdefault(name, dict(name=name, kind=node['kind'], requires=node['requires'],
-                tokens=node['tokens'], sha256=node['sha256'], views=[]))
+                tokens=node['tokens'], sha256=node['sha256'], views=[], arrays=node['arrays']))
             view = dict(unit=unit, preprocessed_line=node['line'], preprocessed_start=node['start'], sha256=node['sha256'])
             if view not in entry['views']:
                 entry['views'].append(view)
@@ -786,7 +821,7 @@ def analyze(observations, type_indexes):
                                   preprocessed_line=declaration.tokens[0].line, origin=declaration.origin,
                                   preprocessed_start=declaration.tokens[0].start,
                                   preprocessed_end=declaration.tokens[-1].end,
-                                  aliases=declaration.aliases, common=declaration.common,
+                                  aliases=declaration.aliases, common=declaration.common, common_members=common,
                                   members=parsed,
                                   tokens=[x.value for x in declaration.tokens]))
         if closed_views:
@@ -1003,6 +1038,52 @@ endif()
             'Makefile': b'.DEFAULT_GOAL := all\ninclude sources.mk\n.PHONY: all\nall: ppc-prepared-all\n'}
 
 
+def array_bound_checks(groups, unit):
+    checks, seen = [], set()
+
+    def add(expression, bounds):
+        for bound in bounds:
+            element = '('+expression+')[0]'
+            if (expression, bound) not in seen:
+                seen.add((expression, bound))
+                checks.append('sizeof('+expression+') > 0 && sizeof('+element+') > 0')
+                checks.append('sizeof('+expression+') / sizeof('+element+') == '+str(bound))
+            expression = element
+
+    for group in groups:
+        observations = [o for o in group['observations'] if o['unit'] == unit]
+        for observation in observations:
+            for field in observation['common_members']:
+                add('((struct '+group['name']+' *)0)->'+field['name'], field.get('array_bounds', []))
+        if any(not observation['extension'] for observation in observations):
+            for observation in group['observations']:
+                for field in observation['members']:
+                    add('((struct '+group['name']+'.'+field['name']+' *)0)->'+field['name'], field.get('array_bounds', []))
+        for node in group['type_dependencies']['nodes']:
+            if not any(view['unit'] == unit for view in node['views']):
+                continue
+            typename = node['name'][8:] if node['name'].startswith('typedef ') else node['name']
+            for array in node['arrays']:
+                expression = ('(('+typename+' *)0)->'+array['member'] if 'member' in array else
+                              '*(('+typename+' *)0)')
+                add(expression, array['bounds'])
+    return checks
+
+
+def preprocessed_arguments(arguments):
+    """Keep language/codegen flags without replaying macros or forced headers."""
+    result, i = [], 0
+    while i < len(arguments):
+        arg = arguments[i]
+        if arg in ('-I', '-D', '-U', '-include', '-idirafter'):
+            i += 2
+            continue
+        if not arg.startswith(('-I', '-D', '-U')):
+            result.append(arg)
+        i += 1
+    return result
+
+
 def prepare(compiler, target, output, units, files, groups, diagnostics, artifacts):
     blocked = [g['name'] for g in groups if g['status'] == 'blocked']
     if blocked or any(d['severity'] == 'error' for d in diagnostics):
@@ -1132,13 +1213,30 @@ def prepare(compiler, target, output, units, files, groups, diagnostics, artifac
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
             if process.returncode:
                 raise AnalysisError('prepared unit did not compile: '+unit['file']+'\n'+process.stderr)
+            checks = array_bound_checks(groups, unit['id'])
+            if checks:
+                probe = work/(unit['id']+'.array-check.c')
+                name = '__ppc_close_array_check_'+unit['id']
+                while name in right:
+                    name += '_x'
+                # A false constant creates duplicate case 0 labels. This uses
+                # the compiler's ICE checks without running user code or
+                # requiring C11 _Static_assert support in its frontend.
+                body = '\n'.join('switch (0) { case 0: case ('+condition+'):; }' for condition in checks)
+                probe.write_text(actual+'\nstatic void '+name+'(void) {\n'+body+'\n}\n', encoding='utf-8')
+                process = subprocess.run([str(compiler), *preprocessed_arguments(unit['arguments']),
+                                          '-x', 'c', '-S', str(probe), '-o', str(work/(unit['id']+'.array-check.s'))],
+                                         cwd=work, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+                if process.returncode:
+                    raise AnalysisError('prepared array bounds did not validate: '+unit['file']+'\n'+process.stderr)
+            unit['array_bound_checks'] = checks
             unit['validated_preprocessed_sha256'] = digest(actual.encode())
     for path, record in files.items():
         if digest(path.read_bytes()) != record['sha256']:
             raise AnalysisError('input changed while preparing: '+str(path))
     return dict(closed_types=list(headers), type_headers=headers, units=prepared_units,
                 files=copied, moves=moves, includes=includes,
-                validation='whole-preprocessed-token-comparison-and-native-assembly')
+                validation='whole-preprocessed-token-comparison-native-assembly-and-array-bound-checks')
 
 
 def publish(output, artifacts):

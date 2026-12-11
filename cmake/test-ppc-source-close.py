@@ -106,6 +106,129 @@ int from_extra(void) {
                  for name in ('main.ppc', 'extra.ppc', 'types.pph')}
         return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
 
+    def prepare_array_fixture(self):
+        example = options.source_dir/'examples/source-close/fixed-arrays'
+        paths = {name: self.source('arrays/'+name, (example/name).read_text())
+                 for name in ('main.ppc', 'extra.ppc', 'types.pph')}
+        return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
+
+    def test_prepare_fixed_arrays_typedefs_records_and_isolation(self):
+        files, header = self.prepare_array_fixture()
+        before = {path: path.read_bytes() for path in [*files, header]}
+        original = self.root/'array-original'
+        run(options.compiler, *files, '-o', original)
+        self.assertEqual('fixed arrays OK\n', run(original).stdout)
+        self.analyze(*files, extra=['--prepare'])
+        report = self.report()
+        group = report['generalizations'][0]
+        self.assertEqual('candidate', group['status'])
+        nodes = {n['name']: n for n in group['type_dependencies']['nodes']}
+        self.assertEqual([dict(bounds=[3])], nodes['typedef Row']['arrays'])
+        self.assertEqual([dict(bounds=[2])], nodes['typedef Matrix']['arrays'])
+        self.assertEqual([8], nodes['struct Block']['arrays'][0]['bounds'])
+        definition = next(o for o in group['observations'] if not o['extension'])
+        self.assertEqual([2, 3], definition['members'][0]['array_bounds'])
+        for unit in report['preparation']['units']:
+            self.assertTrue(unit['array_bound_checks'])
+            # The main unit also checks array specializations borrowed from extra.
+            self.assertIn('Data.points', str(unit['array_bound_checks']))
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        self.assertEqual(run(original).stdout, run(self.compile_prepared('array-native')).stdout)
+        (self.root/'arrays').rename(self.root/'arrays-hidden')
+        self.assertEqual('fixed arrays OK\n', run(self.compile_prepared('array-isolated')).stdout)
+
+    def test_fixed_array_literals_named_zero_and_enum_common(self):
+        source = self.source('array-forms.ppc', '''typedef int Row[3];
+typedef struct Holder { Row rows[2]; int *pointers[2]; } Holder;
+typedef struct Point { int value; } Point;
+struct Choice { char name[0x4UL]; } enum { one };
+struct Data {} case {
+  default char origin[4];
+  int numbers[(0b10U)][03];
+  Point points[2], others[2];
+  Holder holder;
+};
+int main(void) {
+  struct Choice.one choice;
+  struct Data.origin zero;
+  struct Data.numbers numbers;
+  choice.name[3] = 7;
+  zero.origin[3] = 8;
+  numbers.numbers[1][2] = 9;
+  return choice.name[3] != 7 || zero.origin[3] != 8 || numbers.numbers[1][2] != 9;
+}
+''')
+        self.analyze(source, extra=['--prepare'])
+        run(self.compile_prepared())
+        group = next(g for g in self.report()['generalizations'] if g['name'] == 'Data')
+        members = {field['name']: field for field in group['observations'][0]['members']}
+        self.assertEqual([2, 3], members['numbers']['array_bounds'])
+        self.assertEqual([2], members['others']['array_bounds'])
+
+    def test_array_dependency_macro_bounds_and_conflicting_views(self):
+        self.source('array-context.pph', '''typedef int Row[WIDTH];
+typedef struct Payload { Row rows[2]; } Payload;
+typedef struct Data {} case { Payload payload; } Data;
+''')
+        self.source('first.ppc', '#include "array-context.pph"\nint main(void){return 0;}\n')
+        self.source('second.ppc', '#include "array-context.pph"\n')
+        project = self.source('array-context.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+            dict(file='first.ppc', arguments=['-DWIDTH=3']), dict(file='second.ppc', arguments=['-DWIDTH=4'])])))
+        self.analyze(extra=['--project', project])
+        self.assertEqual('blocked', self.report()['generalizations'][0]['status'])
+        self.assertIn('differs between views: typedef Row', str(self.report()['generalizations'][0]['reasons']))
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        self.analyze(extra=['--project', project, '--prepare'], expected=2)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+        data = json.loads(project.read_text())
+        data['units'][1]['arguments'] = ['-DWIDTH=3']
+        project.write_text(json.dumps(data))
+        self.analyze(extra=['--project', project, '--prepare'])
+        run(self.compile_prepared())
+
+    def test_array_bounds_reject_unsupported_and_incomplete_shapes(self):
+        for bound in ['', '*', '0', '-1', '2+1', 'COUNT', '(COUNT)', 'sizeof(int)', '1.0',
+                      '09', '2147483648', '2][2147483647', 'const 3', 'static 3']:
+            with self.subTest(bound=bound):
+                source = self.source('array-bound.ppc', 'int COUNT;\nstruct Data {} case { int values['+bound+']; };\n')
+                self.analyze(source)
+                self.assertEqual('blocked', self.report()['generalizations'][0]['status'])
+                self.assertIn('array', str(self.report()['generalizations'][0]['reasons']))
+                self.analyze(source, extra=['--prepare'], expected=2)
+        source = self.source('incomplete-alias.ppc', 'typedef int Row[];\nstruct Data {} case { Row row; };\n')
+        self.analyze(source)
+        self.assertEqual('blocked', self.report()['generalizations'][0]['status'])
+        source = self.source('macro-bound.ppc', '#define COUNT 3\nstruct Data {} case { int values[COUNT]; };\n')
+        self.analyze(source)
+        self.assertIn('source origin is macro-expanded', str(self.report()['generalizations'][0]['reasons']))
+
+    def test_array_byte_size_overflow_preserves_previous_result(self):
+        good = self.source('keep.ppc', 'struct Keep {} enum { one };\n')
+        self.analyze(good)
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        for text in [
+            'struct Data {} case { long values[1073741825]; };\n',
+            'typedef long Row[1073741825];\nstruct Data {} case { Row row; };\n',
+            'struct Payload { long values[1073741825]; };\nstruct Data {} case { struct Payload item; };\n',
+        ]:
+            with self.subTest(text=text):
+                source = self.source('overflow.ppc', text)
+                result = self.analyze(source, extra=['--prepare'], expected=2)
+                self.assertIn('prepared array bounds did not validate', result.stderr)
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
+    def test_fixed_array_example_manifest_and_cmake_make(self):
+        example = options.source_dir/'examples/source-close/fixed-arrays'
+        self.analyze(extra=['--project', example/'project.json', '--prepare'])
+        build = self.root/'array-cmake'
+        run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler))
+        run(options.cmake, '--build', build)
+        self.assertEqual('fixed arrays OK\n', run(build/'source-close-array-example').stdout)
+        run('make', '-C', self.output)
+        program = run('make', '-s', '-C', self.output, 'ppc-prepared-print-program').stdout.strip()
+        self.assertEqual('fixed arrays OK\n', run((self.output/program).resolve()).stdout)
+
     def test_prepare_named_record_typedef_graph_and_common_fields(self):
         files, header = self.prepare_named_fixture()
         before = {path: path.read_bytes() for path in [*files, header]}
@@ -180,7 +303,7 @@ int main(void){ struct Point p = {3}; struct Value.pointer v; v.pointer = &p; re
         for prefix, payload, reason in [
             ('struct Missing;', 'struct Missing *', 'not complete/visible'),
             ('struct Loop { struct Loop *next; };', 'struct Loop', 'cyclic C type dependency'),
-            ('struct Array { int x[3]; };', 'struct Array', 'declarator needs semantic analysis'),
+            ('struct Array { int x[]; };', 'struct Array', 'array bound needs a positive integer literal'),
             ('struct Bits { unsigned x:3; };', 'struct Bits', 'declarator needs semantic analysis'),
             ('struct Callback { int (*f)(void); };', 'struct Callback', 'unsupported case declarator'),
             ('struct Payload { int x; } __attribute__((packed));', 'struct Payload', 'attributes'),
@@ -290,12 +413,13 @@ int main(void) {
         run(self.compile_prepared())
 
     def test_prepare_forced_include(self):
-        self.source('forced.pph', 'typedef struct Forced {} enum { first } Forced;\n')
-        self.source('forced.ppc', 'Forced + { second }; int main(void){return get_spec_size(Forced)!=3;}\n')
+        self.source('forced.pph', 'typedef struct Forced { int data[3]; } enum { first } Forced;\n')
+        self.source('forced.ppc', 'Forced + { second }; int main(void){Forced.first f; f.data[2]=3; return get_spec_size(Forced)!=3 || f.data[2]!=3;}\n')
         project = self.source('forced.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
             dict(file='forced.ppc', arguments=['-include', 'forced.pph'])])))
         self.analyze(extra=['--project', project, '--prepare'])
         run(self.compile_prepared())
+        self.assertTrue(self.report()['preparation']['units'][0]['array_bound_checks'])
 
     def test_prepare_crlf_multiline_and_nested_comments(self):
         source = self.source('comments.ppc', '')
@@ -350,7 +474,7 @@ int main(void) {
         self.analyze(good)
         before = {p.name: p.read_bytes() for p in self.output.iterdir()}
         for text in [
-                'struct Array {} case { int a[3]; };\n',
+                'struct Array {} case { int a[]; };\n',
                 'struct Opaque; int f<struct Opaque *x>(void);\n',
                 '#if 0\nstruct Macro {} enum { one };\n#endif\n#define DECL struct Macro {} enum { one };\nDECL\n',
                 'struct Good {} enum {\n#define OTHER 1\none };\n',
@@ -399,6 +523,20 @@ int main(void) {
                 if mode == 'closed':
                     report = json.loads(Path(str(exe)+'.closed.json').read_text())
                     self.assertEqual(['measure'], report['selected_families'])
+                    self.assertTrue(report['optimization_applied'])
+
+    def test_prepare_fixed_arrays_with_llvm_and_static_tables(self):
+        env = self.llvm_environment()
+        files, _ = self.prepare_array_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        for mode, flags in [('O0', ['--backend=llvm', '-O0']), ('O2', ['--backend=llvm', '-O2']),
+                            ('closed', ['--closed-program', '-O2'])]:
+            with self.subTest(mode=mode):
+                exe = self.compile_prepared('arrays-'+mode, flags, env)
+                self.assertEqual('fixed arrays OK\n', run(exe).stdout)
+                if mode == 'closed':
+                    report = json.loads(Path(str(exe)+'.closed.json').read_text())
+                    self.assertEqual(['total'], report['selected_families'])
                     self.assertTrue(report['optimization_applied'])
 
     def test_prepare_static_tables_with_existing_llvm_pass(self):
@@ -593,8 +731,8 @@ void function(void) { struct Local {} enum { one }; }
         self.analyze(source)
         groups = self.report()['generalizations']
         self.assertEqual({'Named', 'Array', 'Sized', 'OpenUnion', 'Local'}, {g['name'] for g in groups})
-        self.assertEqual('candidate', next(g for g in groups if g['name'] == 'Named')['status'])
-        self.assertTrue(all(g['status'] == 'blocked' for g in groups if g['name'] != 'Named'))
+        self.assertTrue(all(g['status'] == 'candidate' for g in groups if g['name'] in {'Named', 'Array'}))
+        self.assertTrue(all(g['status'] == 'blocked' for g in groups if g['name'] not in {'Named', 'Array'}))
         self.assertIsNone(next(g for g in groups if g['name'] == 'OpenUnion')['proposed_indices'])
 
     def test_attributed_definition_is_never_silently_omitted(self):

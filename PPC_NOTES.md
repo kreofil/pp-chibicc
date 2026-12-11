@@ -19,7 +19,7 @@ validate the transformation before publication. Unresolved/opaque views, complex
 types, custom line directives, inline assembly and file/time-sensitive macros
 remain rejected. The existing --closed-program pass can build static handler
 tables from prepared sources; the separate static-state branch is not reused.
-43 integration tests cover analysis, preparation, separate native/LLVM linking,
+50 integration tests cover analysis, preparation, separate native/LLVM linking,
 build systems and input preservation. PPC registration ABI is unchanged.
 
 Source closure now supports ordinary C records and one-name typedef chains in
@@ -34,6 +34,22 @@ field/declarator/attribute forms remain blocked. A named-types multi-file exampl
 and native/LLVM O0/O2/closed tests exercise nested records, aliases, common/zero
 payloads, input preservation and unavailable/conflicting dependencies. Compiler
 sources and the PPC ABI are unchanged by this type-graph addition.
+
+Source closure accepts fixed arrays in common/case fields, ordinary C records
+and simple typedef chains, including multiple dimensions, arrays of records and
+pointers, and typed zero payloads. Bounds use positive integer literals (including
+parentheses and integer bases/suffixes), within the compiler's positive int
+dimension/product range. Preprocessed macro bounds work in ordinary C types;
+expression/name-dependent/incomplete/zero/VLA bounds and complex declarators
+remain blocked. Reports include direct array_bounds, C-node arrays and per-unit
+sizeof conditions. Before publication, temporary native compilation checks each
+dimension with sizeof-array/sizeof-element, including borrowed specializations;
+false conditions create duplicate switch labels. This catches byte-size overflow
+without evaluating C arithmetic in Python or executing user code. Probe sources
+use preprocessed copies without replaying forced headers/macros. The fixed-arrays
+multi-file example runs natively, in LLVM O0/O2 and closed mode; tests cover
+isolation, macro/view mismatches, overflow/output preservation and CMake/Make.
+No compiler source or PPC ABI changes are needed for this utility extension.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies

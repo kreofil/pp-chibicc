@@ -1,0 +1,14 @@
+#include "types.pph"
+int puts(const char *);
+
+int main(void) {
+  Data.numbers value;
+  value.label[0] = 1;
+  int next = 1;
+  for (int row = 0; row < 2; row++)
+    for (int column = 0; column < 3; column++)
+      value.numbers[row][column] = next++;
+  if (total<&value>() != 22 || from_extra() != 102 || get_spec_size(Data) != 6) return 1;
+  puts("fixed arrays OK");
+  return 0;
+}

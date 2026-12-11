@@ -29,6 +29,8 @@ headers, commented original declarations, source maps and CMake/Make builds.
 Original files and translation-unit boundaries are preserved.
 Ordinary C records and typedef dependencies are checked across units before
 closing types; see the [named-type example](examples/source-close/named-types).
+[Fixed arrays](examples/source-close/fixed-arrays) are supported with literal
+bounds and compiler-checked extents during preparation.
 
 The project uses an out-of-source CMake build. Compiler sources stay in `src`,
 intermediate results are written to `build`, and the successful user-facing
