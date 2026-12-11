@@ -1,0 +1,7 @@
+#include "types.pph"
+
+int main(void) {
+  Color.red color;
+  Value.integer value = {42};
+  return get_spec_var_index(&color) != 1 || value.integer != 42;
+}

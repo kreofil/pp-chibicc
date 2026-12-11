@@ -3,6 +3,17 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
+The independent tools/ppc-close-src analyzer accepts explicit .c/.ppc units or
+a ppchibicc.source-project.v1 JSON description with per-unit working directories
+and compiler arguments. It uses existing -E/-M preprocessing, keeps translation
+units separate, indexes enum/case definitions and extensions, and reports source
+origins, candidate/closed/blocked states and proposed coordinates. Macro/ambiguous
+origins and unsupported C type dependencies remain blocked. Reports, per-unit .i
+snapshots and a planned source map are emitted atomically; input sources/build
+files are not rewritten. This first analysis stage does not generate const types
+or reuse the separate static-state branch. Installation, docs and regression tests
+are included. Compiler source, language semantics and registration ABI are unchanged.
+
 Case generalizations now require an explicit type for every specialization
 declaration, including default and + extensions. Tag-only alternatives use
 void (including comma-separated declarators). Bare-name extensions no longer

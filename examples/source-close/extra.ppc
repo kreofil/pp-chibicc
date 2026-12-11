@@ -1,0 +1,4 @@
+#include "types.pph"
+
+Color + { green, blue };
+Value + { double real; void empty; };

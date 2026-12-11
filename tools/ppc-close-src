@@ -1,0 +1,724 @@
+#!/usr/bin/env python3
+"""Analyze source-level PPC closure without rewriting the input project."""
+import argparse
+from bisect import bisect_right
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+PROJECT_SCHEMA = 'ppchibicc.source-project.v1'
+REPORT_SCHEMA = 'ppchibicc.source-analysis.v1'
+MAP_SCHEMA = 'ppchibicc.source-map.v1'
+OWNER_SCHEMA = 'ppchibicc.source-analysis-output.v1'
+KINDS = {'case', 'enum', 'nullptr', 'union'}
+PRIMITIVES = {'void', 'bool', '_Bool', 'char', 'short', 'int', 'long',
+              'signed', 'unsigned', 'float', 'double'}
+QUALIFIERS = {'const', 'volatile', 'restrict', '_Atomic'}
+KEYWORDS = PRIMITIVES | QUALIFIERS | KINDS | set('''auto break continue default do else extern
+for goto if inline register return sizeof static struct switch typedef while _Alignas _Alignof
+_Generic _Noreturn _Static_assert _Thread_local true false'''.split())
+TOKEN = re.compile(r'''(?P<space>\s+)|(?P<comment>//[^\n]*|/\*.*?\*/)|
+    (?P<string>(?:u8|[LuU])?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))|
+    (?P<id>[A-Za-z_][A-Za-z_0-9]*)|
+    (?P<number>(?:[0-9]|\.[0-9])(?:[A-Za-z_0-9.]|[eEpP][+-])*)|
+    (?P<op>\.\.\.|>>=|<<=|->|\+\+|--|&&|\|\||==|!=|<=|>=|<<|>>|\+=|-=|\*=|/=|%=|&=|\|=|\^=|.)
+    ''', re.X | re.S)
+PAIR = {'{': '}', '(': ')', '[': ']'}
+
+
+class AnalysisError(Exception):
+    pass
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_json(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError) as error:
+        raise AnalysisError(str(path)+': '+str(error)) from error
+
+
+def strings(value, label):
+    if not isinstance(value, list) or any(not isinstance(x, str) or '\0' in x for x in value):
+        raise AnalysisError(label+' must be an array of strings')
+    return value
+
+
+def check_arguments(args):
+    """Accept compilation options, never a second input/output or driver action."""
+    with_value = {'-I', '-D', '-U', '-include', '-idirafter'}
+    exact = {'-fcommon', '-fno-common', '-fpic', '-fPIC', '-fno-pic',
+             '-ffreestanding', '-fno-builtin', '-fno-strict-aliasing',
+             '-fno-omit-frame-pointer', '-fno-stack-protector', '-m64',
+             '-mno-red-zone', '-w', '-pthread'}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in with_value:
+            i += 1
+            if i == len(args) or not args[i]:
+                raise AnalysisError('missing value for compilation option '+arg)
+        elif (arg not in exact and not re.fullmatch(r'-[IDU].+|-O[0123sz]?|-std=[A-Za-z0-9_+]+|-g[0-9]?|-W[A-Za-z0-9_=+-]+', arg)):
+            raise AnalysisError('unsupported compilation argument: '+arg+
+                                '; supply options only, without source, -c, -o or build-mode flags')
+        i += 1
+
+
+def resolve_compiler(name, base):
+    if name and (os.sep in name or (os.altsep and os.altsep in name)):
+        path = (base/name).resolve()
+    else:
+        found = shutil.which(name or 'ppchibicc')
+        path = Path(found) if found else Path(__file__).resolve().parent.parent/'bin/ppchibicc'
+        if name and name != 'ppchibicc' and not found:
+            raise AnalysisError('compiler not found: '+name)
+    if not path.is_file() or not os.access(str(path), os.X_OK):
+        raise AnalysisError('compiler is not executable: '+str(path)+'; build ppchibicc or pass --compiler')
+    return path.resolve()
+
+
+def inputs(args):
+    base, project = Path.cwd(), {}
+    if args.project:
+        if args.files or args.include or args.define or args.undefine:
+            raise AnalysisError('--project cannot be combined with positional files or -I/-D/-U')
+        path = args.project.resolve()
+        project = load_json(path)
+        if not isinstance(project, dict) or project.get('schema') != PROJECT_SCHEMA:
+            raise AnalysisError('project schema must be '+PROJECT_SCHEMA)
+        unknown = set(project)-{'schema', 'compiler', 'target', 'output', 'units'}
+        if unknown:
+            raise AnalysisError('unknown project fields: '+', '.join(sorted(unknown)))
+        base = path.parent
+        units = project.get('units')
+        if not isinstance(units, list) or not units:
+            raise AnalysisError('project units must be a nonempty array')
+    else:
+        if not args.files:
+            raise AnalysisError('supply source files or --project')
+        flags = ['-I'+x for x in args.include]+['-D'+x for x in args.define]+['-U'+x for x in args.undefine]
+        units = [dict(file=str(path), directory=str(base), arguments=flags) for path in args.files]
+    compiler_name = args.compiler if args.compiler is not None else project.get('compiler')
+    if compiler_name is not None and not isinstance(compiler_name, str):
+        raise AnalysisError('compiler must be a string')
+    compiler = resolve_compiler(compiler_name, base if args.compiler is None else Path.cwd())
+    target = project.get('target', 'program')
+    if not isinstance(target, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9.-]*', target):
+        raise AnalysisError('target must be a simple target name')
+    out = args.out if args.out is not None else project.get('output', 'prepared')
+    if not isinstance(out, (str, Path)):
+        raise AnalysisError('output must be a path')
+    output = ((Path.cwd() if args.out is not None else base)/out).resolve()
+    result, seen = [], {}
+    for entry in units:
+        if not isinstance(entry, dict) or set(entry)-{'file', 'directory', 'arguments'}:
+            raise AnalysisError('each unit must contain file, optional directory and arguments')
+        if not isinstance(entry.get('file'), str) or not isinstance(entry.get('directory', '.'), str):
+            raise AnalysisError('unit file/directory must be strings')
+        directory = (base/entry.get('directory', '.')).resolve()
+        filename = entry['file']
+        path = (directory/filename).resolve()
+        if not directory.is_dir() or not path.is_file():
+            raise AnalysisError('source or working directory does not exist: '+str(path))
+        if path.suffix not in ('.c', '.ppc'):
+            raise AnalysisError('translation units must use .c or .ppc; headers belong in #include: '+str(path))
+        flags = strings(entry.get('arguments', []), 'unit arguments')
+        check_arguments(flags)
+        key = json.dumps([str(path), str(directory), filename, flags], ensure_ascii=True)
+        ident = digest(key.encode())[:16]
+        if ident in seen:
+            if seen[ident] != key:
+                raise AnalysisError('unit identifier collision')
+            continue
+        seen[ident] = key
+        name = re.sub(r'[^A-Za-z0-9_-]', '_', path.stem)[:80]+'__'+ident
+        result.append(dict(id=ident, file=str(path), source_argument=filename, directory=str(directory),
+                           arguments=flags, planned_file=name+path.suffix, preprocessed_file=name+'.i'))
+    return compiler, target, output, result
+
+
+def invoke(compiler, unit, action):
+    dependency_target = ['-MT', 'ppc_close_input'] if action == '-M' else []
+    command = [str(compiler), *unit['arguments'], *dependency_target, action, unit['source_argument']]
+    try:
+        process = subprocess.run(command, cwd=unit['directory'], text=True, encoding='utf-8',
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+        raise AnalysisError('preprocessor failed for '+unit['file']+': '+str(error)) from error
+    if process.returncode:
+        raise AnalysisError('preprocessor failed for '+unit['file']+':\n'+process.stderr)
+    return process.stdout
+
+
+def dependencies(text, directory):
+    # ppchibicc's -M quotes spaces/# with backslashes and dollars as $$.
+    text = text.replace('\\\n', '')
+    colon = None
+    escaped = False
+    for i, char in enumerate(text):
+        if char == ':' and not escaped:
+            colon = i
+            break
+        escaped = char == '\\' and not escaped
+    if colon is None:
+        raise AnalysisError('invalid dependency output from the compiler')
+    words, word, i = [], [], colon+1
+    while i < len(text):
+        char = text[i]
+        if char == '\\' and i+1 < len(text):
+            i += 1
+            word.append(text[i])
+        elif char == '$' and text[i:i+2] == '$$':
+            word.append('$')
+            i += 1
+        elif char.isspace():
+            if word:
+                words.append(''.join(word))
+                word = []
+        else:
+            word.append(char)
+        i += 1
+    if word:
+        words.append(''.join(word))
+    return list(dict.fromkeys((Path(directory)/x).resolve() for x in words))
+
+
+@dataclass
+class Token:
+    value: str
+    start: int
+    end: int
+    line: int
+
+
+def tokenize(text, raw=False):
+    original, positions, line_starts = text, None, [0]
+    if raw:
+        # C removes escaped newlines before recognizing comments/directives.
+        # Preserve a map back to the physical file for later refactoring.
+        positions, characters, offset = [], [], 0
+        while offset < len(original):
+            length = 3 if original[offset:offset+3] == '\\\r\n' else 2 if original[offset:offset+2] == '\\\n' else 0
+            if length:
+                offset += length
+                continue
+            positions.append(offset)
+            characters.append(original[offset])
+            offset += 1
+        text = ''.join(characters)
+        line_starts += [i+1 for i, char in enumerate(original) if char == '\n']
+    result, line, i, bol = [], 1, 0, True
+    while i < len(text):
+        if raw and bol and text[i] == '#':
+            end = i
+            while True:
+                end = text.find('\n', end)
+                if end < 0:
+                    end = len(text)
+                    break
+                end += 1
+                if not text[i:end].rstrip('\n').endswith('\\'):
+                    break
+            line += text[i:end].count('\n')
+            i, bol = end, True
+            continue
+        match = TOKEN.match(text, i)
+        if not match:
+            raise AnalysisError('cannot tokenize source at line '+str(line))
+        value = match[0]
+        if match.lastgroup not in ('space', 'comment'):
+            start = positions[i] if positions is not None else i
+            end = positions[match.end()-1]+1 if positions is not None else match.end()
+            source_line = bisect_right(line_starts, start) if raw else line
+            result.append(Token(value, start, end, source_line))
+            bol = False
+        elif '\n' in value:
+            bol = True
+        line += value.count('\n')
+        i = match.end()
+    return result
+
+
+def pairs(tokens):
+    stack, result = [], {}
+    for i, token in enumerate(tokens):
+        value = token.value
+        if value in PAIR:
+            stack.append((value, i))
+        elif value in PAIR.values():
+            if not stack or PAIR[stack[-1][0]] != value:
+                raise AnalysisError('unbalanced source delimiters at preprocessed line '+str(token.line))
+            _, opening = stack.pop()
+            result[opening] = i
+    if stack:
+        raise AnalysisError('unbalanced source delimiters')
+    return result
+
+
+def split_groups(values, separator):
+    result, current, depth = [], [], 0
+    for value in values:
+        if value in PAIR:
+            depth += 1
+        elif value in PAIR.values():
+            depth -= 1
+        if value == separator and depth == 0:
+            result.append(current)
+            current = []
+        else:
+            current.append(value)
+    if current:
+        result.append(current)
+    return result
+
+
+def identifier(value):
+    return bool(re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', value)) and value not in KEYWORDS
+
+
+def members(kind, values):
+    result, issues = [], []
+    if kind == 'enum':
+        for chunk in split_groups(values, ','):
+            if len(chunk) == 1 and identifier(chunk[0]) and chunk[0] not in {'default', 'void'}:
+                result.append(dict(name=chunk[0], type='void', default=False, spelling=chunk))
+            else:
+                issues.append('unsupported enum alternative: '+' '.join(chunk))
+        return result, issues
+    for declaration in split_groups(values, ';'):
+        if not declaration:
+            continue
+        is_default = declaration[0] == 'default'
+        rest = declaration[1:] if is_default else declaration
+        base, i = [], 0
+        while i < len(rest) and rest[i] in PRIMITIVES | QUALIFIERS:
+            base.append(rest[i])
+            i += 1
+        if not base:
+            # Preserve observations about named/inline payloads, without claiming
+            # type compatibility or insertion-order safety for an emitter.
+            if rest and rest[0] in {'struct', 'union', 'enum'}:
+                base.append(rest[0])
+                i = 1
+                if i < len(rest) and identifier(rest[i]):
+                    base.append(rest[i])
+                    i += 1
+                if i < len(rest) and rest[i] == '{':
+                    nesting, start = 1, i
+                    i += 1
+                    while i < len(rest) and nesting:
+                        nesting += (rest[i] == '{')-(rest[i] == '}')
+                        i += 1
+                    base += rest[start:i]
+            elif rest and identifier(rest[0]):
+                base, i = [rest[0]], 1
+            issues.append('payload/common-field type needs semantic dependency analysis: '+' '.join(rest))
+        if not base or i == len(rest):
+            issues.append('unsupported case declaration: '+' '.join(declaration))
+            continue
+        for declarator in split_groups(rest[i:], ','):
+            j = 0
+            while j < len(declarator) and declarator[j] in {'*'} | QUALIFIERS:
+                j += 1
+            if j == len(declarator) or not identifier(declarator[j]):
+                issues.append('unsupported case declarator: '+' '.join(declarator))
+                continue
+            name = declarator[j]
+            typename = ' '.join(base+declarator[:j]+declarator[j+1:])
+            if j+1 != len(declarator):
+                issues.append('array/function/attributed declarator needs semantic analysis: '+name)
+            result.append(dict(name=name, type=typename, default=is_default,
+                               spelling=base+declarator))
+        if is_default and len(split_groups(rest[i:], ',')) != 1:
+            issues.append('default must describe one zero alternative')
+    return result, issues
+
+
+@dataclass
+class Declaration:
+    tag: str
+    kind: str
+    extension: bool
+    aliases: list
+    common: list
+    items: list
+    closed: bool
+    tokens: list
+    scope: str
+    issues: list = field(default_factory=list)
+    origin: object = None
+
+
+def scan(tokens, strict=True):
+    # This is a conservative PPC declaration index, not a C type checker.
+    try:
+        matching = pairs(tokens)
+    except AnalysisError:
+        if strict:
+            raise
+        # Raw files may contain mutually exclusive, individually balanced #if
+        # branches. Locate each declaration locally instead of combining scopes.
+        matching, stack = {}, []
+        for i, token in enumerate(tokens):
+            if token.value in PAIR:
+                stack.append((token.value, i))
+            elif stack and PAIR[stack[-1][0]] == token.value:
+                _, start = stack.pop()
+                matching[start] = i
+    result, aliases, depth, consumed = [], {}, 0, set()
+    values = [x.value for x in tokens]
+    for i, token in enumerate(tokens):
+        scope = 'global' if depth == 0 else 'local'
+        if i in consumed:
+            continue
+        if values[i] == '{':
+            depth += 1
+        elif values[i] == '}':
+            depth -= 1
+        if scope == 'global' and values[i:i+2] == ['typedef', 'struct'] and i+4 < len(values):
+            if identifier(values[i+2]) and identifier(values[i+3]) and values[i+4] == ';':
+                aliases[values[i+3]] = values[i+2]
+        if scope == 'global' and values[i:i+1] == ['typedef'] and i+3 < len(values):
+            if identifier(values[i+1]) and identifier(values[i+2]) and values[i+3] == ';':
+                aliases[values[i+2]] = values[i+1]
+        if token.value == 'struct':
+            j = i+1
+            tag = values[j] if j < len(values) and identifier(values[j]) else ''
+            if tag:
+                j += 1
+            if values[j:j+2] == ['+', '{'] and j+1 in matching:
+                end = matching[j+1]
+                finish = end+1 if values[end+1:end+2] == [';'] else end
+                result.append(Declaration(tag, '', True, [], [], values[j+2:end], False,
+                                          tokens[i:finish+1], scope))
+                consumed.update(range(i+1, finish+1))
+                continue
+            if j not in matching or values[j:j+1] != ['{']:
+                continue
+            common_end = matching[j]
+            k = common_end+1
+            if k >= len(values) or values[k] not in KINDS:
+                continue
+            kind, alt = values[k], k+1
+            while alt < len(values) and values[alt] not in {'{', ';', '}'}:
+                if alt in matching:
+                    alt = matching[alt]+1
+                else:
+                    alt += 1
+            if alt not in matching or values[alt] != '{':
+                raise AnalysisError('unsupported PPC declaration at line '+str(token.line))
+            alt_end = matching[alt]
+            finish = alt_end+1
+            while finish < len(values) and values[finish] not in {';', '}'}:
+                if finish in matching:
+                    finish = matching[finish]+1
+                else:
+                    finish += 1
+            if finish == len(values) or values[finish] != ';':
+                raise AnalysisError('unterminated PPC declaration at line '+str(token.line))
+            start = i-1 if i and values[i-1] == 'typedef' else i
+            tail = [x for x in values[alt_end+1:finish] if x != 'const']
+            names = tail if start != i and len(tail) == 1 and identifier(tail[0]) else []
+            issues = []
+            if not tag:
+                issues.append('anonymous generalization needs semantic identity analysis')
+            if tail and not names:
+                issues.append('definition is coupled to object, pointer or multiple typedef declarations')
+            if scope == 'global':
+                aliases.update({name: tag for name in names})
+            result.append(Declaration(tag, kind, False, names, values[j+1:common_end],
+                                      values[alt+1:alt_end], 'const' in values[alt_end+1:finish],
+                                      tokens[start:finish+1], scope, issues))
+            consumed.update(range(i+1, finish+1))
+        elif identifier(token.value) and values[i+1:i+3] == ['+', '{'] and i+2 in matching:
+            end = matching[i+2]
+            finish = end+1 if values[end+1:end+2] == [';'] else end
+            result.append(Declaration(token.value, '', True, [], [], values[i+3:end], False,
+                                      tokens[i:finish+1], scope))
+            consumed.update(range(i+1, finish+1))
+    # Never silently omit a PPC definition whose C prefix is outside this
+    # indexer's subset (attributes, declarator extensions, etc.).
+    for k in range(1, len(values)-1):
+        if (k in consumed or values[k] not in KINDS or values[k-1] != '}' or
+                values[k+1] not in {'{', 'sizeof'}):
+            continue
+        start = next((j for j in range(k-1, -1, -1) if values[j] == 'struct'), k)
+        result.append(Declaration('', values[k], False, [], [], [], False,
+                                  tokens[start:k+1], 'global',
+                                  ['PPC definition prefix is outside the supported declaration subset']))
+    return result, aliases
+
+
+def origin_index(paths):
+    result = {}
+    for path in paths:
+        text = path.read_bytes().decode('utf-8')
+        declarations, _ = scan(tokenize(text, raw=True), strict=False)
+        for declaration in declarations:
+            first, last = declaration.tokens[0], declaration.tokens[-1]
+            origin = dict(file=str(path), start=first.start, end=last.end,
+                          line=first.line, end_line=last.line)
+            key = tuple(x.value for x in declaration.tokens)
+            result.setdefault(key, []).append(origin)
+    return result
+
+
+def standard_header(path, compiler):
+    roots = [root.resolve() for root in
+             [Path('/usr/include'), Path('/usr/local/include'), compiler.parent.parent/'include']]
+    return any(path == root or root in path.parents for root in roots)
+
+
+def observe(compiler, units, output):
+    all_files, observations, artifacts = {}, [], {}
+    for unit in units:
+        paths = dependencies(invoke(compiler, unit, '-M'), unit['directory'])
+        if Path(unit['file']) not in paths:
+            raise AnalysisError('dependency output omits the translation unit: '+unit['file'])
+        before = {path: path.read_bytes() for path in paths}
+        text = invoke(compiler, unit, '-E')
+        after = dependencies(invoke(compiler, unit, '-M'), unit['directory'])
+        if paths != after or any(path.read_bytes() != data for path, data in before.items()):
+            raise AnalysisError('input changed during preprocessing: '+unit['file'])
+        for path, data in before.items():
+            if path == output or output in path.parents:
+                raise AnalysisError('output directory contains an input/dependency: '+str(path))
+            sha = digest(data)
+            if path in all_files and all_files[path]['sha256'] != sha:
+                raise AnalysisError('input changed between translation units: '+str(path))
+            all_files[path] = dict(path=str(path), sha256=sha,
+                                  system=standard_header(path, compiler))
+        project_files = [path for path in paths if path == Path(unit['file']) or not standard_header(path, compiler)]
+        raw = origin_index(project_files)
+        tokens = tokenize(text)
+        declarations, aliases = scan(tokens)
+        for declaration in declarations:
+            matches = raw.get(tuple(x.value for x in declaration.tokens), [])
+            # Repeated header observations are coalesced by physical span. Macro
+            # expansion and ambiguous literal matches remain visibly blocked.
+            unique = {json.dumps(x, sort_keys=True): x for x in matches}
+            if len(unique) == 1:
+                declaration.origin = next(iter(unique.values()))
+            else:
+                declaration.issues.append('source origin is macro-expanded, ambiguous or not mapped')
+            observations.append((unit['id'], declaration, aliases))
+        unit['sha256'] = digest(before[Path(unit['file'])])
+        unit['dependencies'] = [str(path) for path in paths]
+        unit['preprocessed_sha256'] = digest(text.encode())
+        unit['token_count'] = len(tokens)
+        artifacts[unit['preprocessed_file']] = text.encode()
+    for path, record in all_files.items():
+        if digest(path.read_bytes()) != record['sha256']:
+            raise AnalysisError('input changed before analysis completed: '+str(path))
+    return all_files, observations, artifacts
+
+
+def analyze(observations):
+    groups, diagnostics, extensions = {}, [], []
+    for unit, declaration, aliases in observations:
+        if declaration.extension:
+            extensions.append((unit, declaration, aliases))
+            continue
+        key = declaration.tag or ('anonymous:'+unit+':'+str(declaration.tokens[0].start))
+        if declaration.scope != 'global':
+            key = 'local:'+unit+':'+str(declaration.tokens[0].start)+':'+key
+        group = groups.setdefault(key, dict(name=declaration.tag or '<anonymous>', kind=declaration.kind,
+                                           definitions=[], extensions=[], aliases=set()))
+        group['definitions'].append((unit, declaration))
+        group['aliases'].update(declaration.aliases)
+    for _, _, aliases in observations:
+        for alias in aliases:
+            name, seen = alias, set()
+            while name in aliases and name not in seen:
+                seen.add(name)
+                name = aliases[name]
+            if name in groups:
+                groups[name]['aliases'].add(alias)
+    for unit, extension, aliases in extensions:
+        name, seen = extension.tag, set()
+        while name in aliases and name not in seen:
+            seen.add(name)
+            name = aliases[name]
+        group = groups.get(name)
+        if group is None or extension.scope != 'global':
+            diagnostics.append(dict(severity='warning' if extension.scope != 'global' else 'error',
+                                    code='unresolved-extension', unit=unit,
+                                    name=extension.tag, line=extension.tokens[0].line,
+                                    origin=extension.origin,
+                                    message='extension has no supported global definition in the selected input set'))
+            continue
+        group['extensions'].append((unit, extension))
+    result = []
+    for group in groups.values():
+        defs, exts = group.pop('definitions'), group.pop('extensions')
+        reasons, errors, locations = [], [], []
+        if group['kind'] not in ('enum', 'case'):
+            reasons.append('this stage supports enum and case only')
+        if len({d.kind for _, d in defs}) != 1:
+            errors.append('generalization forms disagree')
+        if len({tuple(d.common) for _, d in defs}) != 1:
+            reasons.append('common-field spellings differ; semantic compatibility is not established')
+        default, alternatives, closed_views, unit_names, zero_views = None, {}, [], {}, []
+        complete = group['kind'] in ('enum', 'case')
+        ordered = defs+exts
+        # Unit order and token position reflect the supplied preprocessing view.
+        unit_order = list(dict.fromkeys(unit for unit, _, _ in observations))
+        ordered.sort(key=lambda x: (unit_order.index(x[0]), x[1].tokens[0].start))
+        for unit, declaration in ordered:
+            reasons.extend(declaration.issues)
+            if declaration.scope != 'global':
+                reasons.append('local/scoped generalizations require semantic identity analysis')
+            parsed, issues = members('enum' if group['kind'] == 'enum' else 'case', declaration.items)
+            if issues:
+                complete = False
+            reasons.extend(issues)
+            zero_items = [item for item in parsed if item['default']]
+            if not declaration.extension:
+                zero_views.append(zero_items[0]['name'] if zero_items else None)
+            if len(zero_items) > 1 or (zero_items and parsed[0] is not zero_items[0]):
+                errors.append('default must be the single first zero alternative')
+            if declaration.common and group['kind'] in ('enum', 'case'):
+                _, issues = members('case', declaration.common)
+                reasons.extend(issues)
+            names = []
+            for item in parsed:
+                name = item['name']
+                if item['default']:
+                    if declaration.extension or group['kind'] == 'enum':
+                        errors.append('default is permitted only in the initial case definition')
+                    if default and default['name'] != name:
+                        errors.append('zero specialization names disagree')
+                    if default and default['type'] != item['type']:
+                        reasons.append('zero payload spellings differ')
+                    default = default or item
+                else:
+                    names.append(name)
+                    already = unit_names.setdefault(unit, set())
+                    if name in already:
+                        errors.append('specialization '+name+' repeats within one translation unit')
+                    already.add(name)
+                    if name in alternatives and alternatives[name]['type'] != item['type']:
+                        reasons.append('specialization '+name+' has differing payload spellings')
+                    alternatives.setdefault(name, item)
+            if len(names) != len(set(names)):
+                errors.append('duplicate specialization in one declaration')
+            if declaration.closed:
+                closed_views.append(names)
+            locations.append(dict(unit=unit, extension=declaration.extension, closed=declaration.closed,
+                                  preprocessed_line=declaration.tokens[0].line, origin=declaration.origin,
+                                  members=parsed,
+                                  tokens=[x.value for x in declaration.tokens]))
+        if closed_views:
+            if exts:
+                errors.append('extension observed for a const generalization')
+            if any(view != closed_views[0] for view in closed_views) or set(closed_views[0]) != set(alternatives):
+                errors.append('const views disagree with the complete observed specialization set/order')
+            order = closed_views[0]
+        else:
+            order = list(alternatives)
+        if len(set(zero_views)) > 1:
+            errors.append('zero specialization descriptions disagree')
+        if default and default['name'] in alternatives:
+            errors.append('zero name also occurs as a nonzero specialization')
+        if errors:
+            diagnostics.extend(dict(severity='error', code='inconsistent-generalization', name=group['name'],
+                                    message=message) for message in dict.fromkeys(errors))
+        status = ('blocked' if reasons or errors else
+                  'already-closed' if closed_views and all(d.closed for _, d in defs) and not exts else 'candidate')
+        group.update(status=status, reasons=list(dict.fromkeys(errors+reasons)),
+                     aliases=sorted(group['aliases']), observations=locations,
+                     specializations=[dict(name=x['name'], type=x['type'], default=x['default'])
+                                      for x in ([default] if default else [])+list(alternatives.values())],
+                     proposed_indices=([dict(name=default['name'] if default else 'void', index=0,
+                                            type=default['type'] if default else 'void')]+
+                         [dict(name=name, index=i+1, type=alternatives[name]['type']) for i, name in enumerate(order)]) if complete else None,
+                     dependencies_need_review=bool(reasons))
+        result.append(group)
+    return result, diagnostics
+
+
+def publish(output, artifacts):
+    """Replace only an intact directory previously owned by this analyzer."""
+    marker = '.ppc-close-src.json'
+    if output.exists():
+        if not output.is_dir() or output.is_symlink():
+            raise AnalysisError('output must be a real directory: '+str(output))
+        existing = {str(p.relative_to(output)) for p in output.rglob('*')}
+        if existing:
+            owned = load_json(output/marker)
+            hashes = owned.get('files') if isinstance(owned, dict) else None
+            if (not isinstance(hashes, dict) or owned.get('schema') != OWNER_SCHEMA or
+                    existing != set(hashes) | {marker}):
+                raise AnalysisError('output contains files not owned by this analyzer: '+str(output))
+            for name, sha in hashes.items():
+                path = output/name
+                if path.is_symlink() or digest(path.read_bytes()) != sha:
+                    raise AnalysisError('output was edited; choose a new directory: '+str(path))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.'+output.name+'-', dir=output.parent) as directory:
+        staging = Path(directory)/'new'
+        staging.mkdir()
+        for name, data in artifacts.items():
+            (staging/name).write_bytes(data)
+        ownership = dict(schema=OWNER_SCHEMA, files={name: digest(data) for name, data in artifacts.items()})
+        (staging/marker).write_text(json.dumps(ownership, indent=2)+'\n', encoding='utf-8')
+        previous = Path(directory)/'previous'
+        if output.exists():
+            os.replace(output, previous)
+        try:
+            os.replace(staging, output)
+        except OSError:
+            if previous.exists():
+                os.replace(previous, output)
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('files', nargs='*', type=Path)
+    parser.add_argument('--project', type=Path)
+    parser.add_argument('--out', type=Path)
+    parser.add_argument('--compiler')
+    parser.add_argument('-I', dest='include', action='append', default=[])
+    parser.add_argument('-D', dest='define', action='append', default=[])
+    parser.add_argument('-U', dest='undefine', action='append', default=[])
+    args = parser.parse_args()
+    try:
+        compiler, target, output, units = inputs(args)
+        files, observations, artifacts = observe(compiler, units, output)
+        generalizations, diagnostics = analyze(observations)
+        source_map = dict(schema=MAP_SCHEMA, stage='analysis', target=target, units=units,
+                          files=list(files.values()), source_root_rewritten=False)
+        report = dict(schema=REPORT_SCHEMA, stage='analysis', target=target,
+                      compiler=dict(path=str(compiler), sha256=digest(compiler.read_bytes())),
+                      program_completeness='explicit-source-list-not-proven',
+                      assumptions=['all PPC implementation units of one build configuration are listed',
+                                   'unlisted libraries/runtime modules add no specializations',
+                                   'proposed indices are not a proof of the old runtime numbering'],
+                      generalizations=generalizations, diagnostics=diagnostics,
+                      summary={status: sum(g['status'] == status for g in generalizations)
+                               for status in ('candidate', 'already-closed', 'blocked')})
+        for name, data in [('report.json', report), ('source-map.json', source_map)]:
+            artifacts[name] = (json.dumps(data, ensure_ascii=False, indent=2)+'\n').encode()
+        publish(output, artifacts)
+        print('PPC source analysis: '+str(len(units))+' units; '+', '.join(
+            str(value)+' '+key for key, value in report['summary'].items())+'; '+str(output/'report.json'))
+        return 1 if any(d['severity'] == 'error' for d in diagnostics) else 0
+    except (AnalysisError, OSError, UnicodeError, ValueError) as error:
+        print('ppc-close-src: '+str(error), file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,5 @@
+#ifndef SOURCE_CLOSE_TYPES_PPH
+#define SOURCE_CLOSE_TYPES_PPH
+typedef struct Color {} enum { red } Color;
+typedef struct Value {} case { int integer; } Value;
+#endif

@@ -63,6 +63,7 @@ add_custom_command(TARGET ppchibicc_stage1 POST_BUILD
 )
 
 install(TARGETS ppchibicc_stage1 RUNTIME DESTINATION bin)
+install(PROGRAMS tools/ppc-close-src DESTINATION bin)
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/include/" DESTINATION include)
 install(FILES cmake/ppc-static-dispatch.py cmake/ppc-dispatch-report.py cmake/PpchibiccClosedProgram.cmake
   DESTINATION share/ppchibicc)
@@ -306,6 +307,20 @@ add_custom_target(test-examples
 
 add_custom_target(test-all)
 add_dependencies(test-all check-stage1 test-stage2 test-examples)
+
+if(Python3_Interpreter_FOUND)
+  add_custom_target(test-ppc-source-close
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/cmake/test-ppc-source-close.py"
+            --source-dir "${CMAKE_SOURCE_DIR}" --compiler "$<TARGET_FILE:ppchibicc_stage1>"
+            --cmake "${CMAKE_COMMAND}" --build-dir "${CMAKE_BINARY_DIR}"
+    DEPENDS ppchibicc_stage1
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    COMMENT "Checking the independent PPC source analyzer"
+    USES_TERMINAL VERBATIM)
+  add_dependencies(test-all test-ppc-source-close)
+  add_test(NAME ppc-source-close
+    COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target test-ppc-source-close)
+endif()
 
 function(add_llvm_target target script compiler dependency output_name description)
   set(tools_found TRUE)
