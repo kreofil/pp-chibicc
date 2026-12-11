@@ -232,7 +232,9 @@ class DispatchReportTests(unittest.TestCase):
 
     def test_legacy_closed_metadata_remains_readable(self):
         text = self.inputs[2].read_text()
-        runtime_ids = set(re.findall(r'^!(\d+) = [^\n]*, !"runtime",', text, re.M))
+        # Downgrade dispatch metadata only. Service-state records have their
+        # own root and must retain their referenced runtime nodes.
+        runtime_ids = set(re.findall(r'^!(\d+) = !\{!"ppchibicc\.dispatch\.v2", !"runtime",', text, re.M))
         root = re.search(r'^!ppchibicc.dispatch = !\{([^\n]*)\}', text, re.M)
         kept = [i for i in re.findall(r'!(\d+)', root[1]) if i not in runtime_ids]
         text = text[:root.start()]+'!ppchibicc.dispatch = !{'+', '.join('!'+i for i in kept)+'}'+text[root.end():]

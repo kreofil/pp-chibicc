@@ -1562,6 +1562,92 @@ static char *llvm_metadata_string(char *s) {
   return buf;
 }
 
+static int llvm_state_metadata(FILE *out, int id, char *source) {
+  for (PpcTypeInfo *info = ppc_type_info(); info; info = info->next) {
+    Type *ty = info->ty;
+    char *name = llvm_metadata_string(ty->ppc_name);
+    char *kind = ty->size < 0 ? "opaque" :
+                 ty->is_ppc_enum_generalization ? "enum" :
+                 ty->is_ppc_pointer_generalization ? "nullptr" :
+                 ty->is_ppc_union_generalization ? "union" : "case";
+    Member *zero = ty->ppc_default_spec;
+    char *shape = zero ? format("0:%.*s", zero->name->len, zero->name->loc) : "0:void";
+    int extent = 1;
+    for (Member *m = ty->ppc_specs; m; m = m->next) {
+      // Include the payload layout, as well as the tag/name ordering.
+      shape = format("%s;%d:%.*s:%d:%d:%d:%d", shape, m->idx,
+                     m->name->len, m->name->loc, m->ty->kind, m->ty->size,
+                     m->ty->align, m->ty->is_unsigned);
+      extent = MAX(extent, m->idx + 1);
+    }
+    fprintf(out, "!%d = !{!\"ppchibicc.state.v1\", !\"type\", %s, %s, !\"%s\", i1 %s, i32 %d, i32 %d, i32 %d, %s, ptr %s, ptr %s}\n",
+            id++, source, name, kind, ty->is_ppc_const_generalization ? "true" : "false",
+            extent, ty->size, ty->align, llvm_metadata_string(shape),
+            ty->ppc_count_var ? llvm_global_name(ty->ppc_count_var->name) : "null",
+            ty->ppc_spec_ptr_tags_var ? llvm_global_name(ty->ppc_spec_ptr_tags_var->name) : "null");
+    if (ty->is_ppc_union_generalization && ty->size >= 0) {
+      Member *storage = ty->members;
+      while (storage && !storage->is_ppc_union_storage)
+        storage = storage->next;
+      if (!storage)
+        error("LLVM backend: PPC union storage member is missing");
+      fprintf(out, "!%d = !{!\"ppchibicc.state.v1\", !\"union-storage\", %s, %s, i1 %s, i32 %d, i32 %d, i32 %d}\n",
+              id++, source, name, ty->ppc_union_has_explicit_storage ? "true" : "false",
+              ty->ppc_union_payload_size, ty->ppc_union_payload_align, storage->offset);
+    }
+    for (Member *m = ty->ppc_specs; m; m = m->next)
+      if (m->ppc_tag_var)
+        fprintf(out, "!%d = !{!\"ppchibicc.state.v1\", !\"tag\", %s, %s, i32 %d, ptr %s}\n",
+                id++, source, name, m->idx, llvm_global_name(m->ppc_tag_var->name));
+    for (PpcDispatchRuntimeInfo *r = info->runtime; r; r = r->next)
+      fprintf(out, "!%d = !{!\"ppchibicc.state.v1\", !\"runtime\", %s, %s, %s, ptr %s}\n",
+              id++, source, name, llvm_metadata_string(r->role), llvm_global_name(r->fn->name));
+  }
+  for (PpcGlobalTagInfo *info = ppc_global_tag_info(); info; info = info->next)
+    fprintf(out, "!%d = !{!\"ppchibicc.state.v1\", !\"object\", %s, ptr %s, ptr %s, i1 %s}\n",
+            id++, source, llvm_global_name(info->var->name), llvm_global_name(info->fn->name),
+            info->all_closed ? "true" : "false");
+  return id;
+}
+
+// Non-closed views remain excluded from the standalone dispatch report.
+// Preserve their registry descriptions separately so an explicitly complete
+// program can resolve forward declarations against closed definitions.
+static int llvm_registry_metadata(FILE *out, int id, char *source, PpcDispatchInfo *infos) {
+  for (PpcDispatchInfo *info = infos; info; info = info->next) {
+    if (info->all_closed)
+      continue;
+    char *name = llvm_metadata_string(info->name);
+    Type *ty = info->function_ty;
+    char *signature = format("%s%s (%s)", llvm_abi_attr(ty->return_ty),
+                            llvm_return_type(ty->return_ty), llvm_parameters(ty, false, true));
+    fprintf(out, "!%d = !{!\"ppchibicc.registry.v1\", !\"family\", %s, %s, %s, i32 %d, ptr %s}\n",
+            id++, source, name, llvm_metadata_string(signature), info->arity,
+            llvm_global_name(info->table->name));
+    for (int i = 0; i < info->arity; i++)
+      fprintf(out, "!%d = !{!\"ppchibicc.registry.v1\", !\"axis\", %s, %s, i32 %d, %s, ptr %s}\n",
+              id++, source, name, i, llvm_metadata_string(info->bases[i]->ppc_name),
+              llvm_global_name(info->bases[i]->ppc_count_var->name));
+    for (PpcDispatchRuntimeInfo *r = info->runtime; r; r = r->next)
+      fprintf(out, "!%d = !{!\"ppchibicc.registry.v1\", !\"runtime\", %s, %s, !\"%s\", ptr %s}\n",
+              id++, source, name, r->role, llvm_global_name(r->fn->name));
+    for (PpcDispatchHandlerInfo *h = info->handlers; h; h = h->next) {
+      char *coordinate = h->is_default ? "*" : "";
+      if (!h->is_default)
+        for (int i = 0; i < info->arity; i++)
+          coordinate = format("%s%s%d", coordinate, i ? "," : "", h->indices[i]);
+      fprintf(out, "!%d = !{!\"ppchibicc.registry.v1\", !\"handler\", %s, %s, %s, ptr %s, i1 %s, i1 %s}\n",
+              id++, source, name, llvm_metadata_string(coordinate),
+              llvm_global_name(h->fn->name), h->fn->is_definition ? "true" : "false",
+              h->fn->is_static ? "true" : "false");
+    }
+    if (info->fallback)
+      fprintf(out, "!%d = !{!\"ppchibicc.registry.v1\", !\"fallback\", %s, %s, ptr %s}\n",
+              id++, source, name, llvm_global_name(info->fallback->name));
+  }
+  return id;
+}
+
 static void llvm_dispatch_metadata(void) {
   char *buf;
   size_t len;
@@ -1569,7 +1655,8 @@ static void llvm_dispatch_metadata(void) {
   int id = 0;
   char *source = llvm_metadata_string(base_file);
   fprintf(out, "!%d = !{!\"ppchibicc.dispatch.v2\", !\"unit\", %s}\n", id++, source);
-  for (PpcDispatchInfo *info = ppc_dispatch_info(); info; info = info->next) {
+  PpcDispatchInfo *infos = ppc_dispatch_info();
+  for (PpcDispatchInfo *info = infos; info; info = info->next) {
     char *name = llvm_metadata_string(info->name);
     if (!info->all_closed) {
       fprintf(out, "!%d = !{!\"ppchibicc.dispatch.v2\", !\"excluded\", %s, %s, !\"open-or-opaque\"}\n",
@@ -1614,11 +1701,28 @@ static void llvm_dispatch_metadata(void) {
               h->fn->is_static ? "true" : "false");
     }
   }
+  int dispatch_end = id;
+  id = llvm_state_metadata(out, id, source);
+  int state_end = id;
+  id = llvm_registry_metadata(out, id, source, infos);
   fclose(out);
   fprintf(llvm_out, "!ppchibicc.dispatch = !{");
-  for (int i = 0; i < id; i++)
+  for (int i = 0; i < dispatch_end; i++)
     fprintf(llvm_out, "%s!%d", i ? ", " : "", i);
-  fprintf(llvm_out, "}\n%s", buf);
+  fprintf(llvm_out, "}\n");
+  if (state_end != dispatch_end) {
+    fprintf(llvm_out, "!ppchibicc.state = !{");
+    for (int i = dispatch_end; i < state_end; i++)
+      fprintf(llvm_out, "%s!%d", i != dispatch_end ? ", " : "", i);
+    fprintf(llvm_out, "}\n");
+  }
+  if (id != state_end) {
+    fprintf(llvm_out, "!ppchibicc.registry = !{");
+    for (int i = state_end; i < id; i++)
+      fprintf(llvm_out, "%s!%d", i != state_end ? ", " : "", i);
+    fprintf(llvm_out, "}\n");
+  }
+  fprintf(llvm_out, "%s", buf);
 }
 
 void codegen_llvm(Obj *prog, FILE *out) {

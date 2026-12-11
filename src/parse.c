@@ -103,7 +103,10 @@ struct PpcGen {
   PpcGen *next;
   Type *ty;
   Token *tok;
+  PpcDispatchRuntimeInfo *runtime;
 };
+
+static PpcGlobalTagInfo *ppc_global_tags;
 
 struct PpcNestedType {
   PpcNestedType *next;
@@ -1951,6 +1954,30 @@ static bool ppc_initializer_has_enum_feature(Initializer *init, bool runtime_onl
   return false;
 }
 
+static bool ppc_object_tags_closed(Type *ty, Initializer *init) {
+  if (ty->kind == TY_ARRAY) {
+    if (!init)
+      return ppc_object_tags_closed(ty->base, NULL);
+    for (int i = 0; i < ty->array_len; i++)
+      if (!ppc_object_tags_closed(ty->base, init->children[i]))
+        return false;
+    return true;
+  }
+  if (ty->kind == TY_UNION && init && init->mem)
+    return ppc_object_tags_closed(init->mem->ty, init->children[init->mem->idx]);
+  if (ty->kind != TY_STRUCT)
+    return true;
+  for (Member *mem = ty->members; mem; mem = mem->next) {
+    if (mem->is_ppc_tag) {
+      if (!mem->ppc_tag_base || !mem->ppc_tag_base->is_ppc_const_generalization)
+        return false;
+    } else if (!ppc_object_tags_closed(mem->ty, init ? init->children[mem->idx] : NULL)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static void ppc_gvar_tag_initializer(Obj *var, Initializer *init, Token *tok) {
   // Explicit closed initializers already contain their tags in .data.
   // Retain startup initialization for tentative/static zero-initialized
@@ -1972,6 +1999,13 @@ static void ppc_gvar_tag_initializer(Obj *var, Initializer *init, Token *tok) {
   fn->body = new_block_node(stmt, tok);
   fn->locals = locals;
   add_type(fn->body);
+
+  PpcGlobalTagInfo *info = calloc(1, sizeof(PpcGlobalTagInfo));
+  info->var = var;
+  info->fn = fn;
+  info->all_closed = ppc_object_tags_closed(var->ty, init);
+  info->next = ppc_global_tags;
+  ppc_global_tags = info;
 }
 
 static void write_bitfield(char *buf, Member *mem, Node *expr) {
@@ -3791,6 +3825,7 @@ static void ppc_mark_union_generalization(Type *base, Token *tok,
   }
 
   base->is_ppc_union_generalization = true;
+  base->ppc_union_has_explicit_storage = storage.is_present;
   base->ppc_union_payload_size = storage.size;
   base->ppc_union_payload_align = storage.align;
   ensure_ppc_tag_member(base);
@@ -5881,6 +5916,18 @@ static Node *ppc_handler_table_index(PpcFunc *ppc_fn, PpcHandler *handler, Token
   return ppc_mixed_index_expr(ppc_fn, tags, tok);
 }
 
+static void ppc_describe_type_runtime(Type *base, char *role, Obj *fn) {
+  for (PpcGen *gen = ppc_gens; gen; gen = gen->next)
+    if (gen->ty == base) {
+      PpcDispatchRuntimeInfo *info = calloc(1, sizeof(PpcDispatchRuntimeInfo));
+      info->role = role;
+      info->fn = fn;
+      info->next = gen->runtime;
+      gen->runtime = info;
+      return;
+    }
+}
+
 static void ppc_make_spec_ctor(Type *base, Member *spec) {
   if (!spec->ppc_tag_var)
     return;
@@ -5889,6 +5936,7 @@ static void ppc_make_spec_ctor(Type *base, Member *spec) {
   Token *tok = spec->tok ? spec->tok : spec->name;
   Obj *fn = new_generated_func(format("__ppc_ctor_101_spec_%d", id++),
                                func_type(ty_void), 101);
+  ppc_describe_type_runtime(base, format("tag:%d", spec->idx), fn);
 
   Obj *locals = NULL;
   fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
@@ -5929,6 +5977,7 @@ static void ppc_make_spec_ptr_tags_ctor(PpcGen *gen) {
   Token *tok = gen->tok;
   Obj *fn = new_generated_func(format("__ppc_ctor_151_spec_ptr_tags_%d", id++),
                                func_type(ty_void), 151);
+  ppc_describe_type_runtime(base, "ptr-init", fn);
 
   Obj *locals = NULL;
   fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
@@ -5990,6 +6039,7 @@ static void ppc_make_spec_ptr_tags_dtor(PpcGen *gen) {
   Obj *fn = new_generated_func(format("__ppc_dtor_151_spec_ptr_tags_%d", id++),
                                func_type(ty_void), 0);
   fn->fini_priority = 151;
+  ppc_describe_type_runtime(base, "ptr-free", fn);
 
   Obj *locals = NULL;
   fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
@@ -6397,6 +6447,21 @@ static void ppc_optimize_call(PpcCall *site) {
   original->next = next;
 }
 
+PpcTypeInfo *ppc_type_info(void) {
+  PpcTypeInfo head = {};
+  PpcTypeInfo *tail = &head;
+  for (PpcGen *gen = ppc_gens; gen; gen = gen->next) {
+    tail = tail->next = calloc(1, sizeof(PpcTypeInfo));
+    tail->ty = gen->ty;
+    tail->runtime = gen->runtime;
+  }
+  return head.next;
+}
+
+PpcGlobalTagInfo *ppc_global_tag_info(void) {
+  return ppc_global_tags;
+}
+
 PpcDispatchInfo *ppc_dispatch_info(void) {
   PpcDispatchInfo head = {};
   PpcDispatchInfo *tail = &head;
@@ -6407,9 +6472,8 @@ PpcDispatchInfo *ppc_dispatch_info(void) {
     for (int i = 0; i < family->ppc_param_count; i++)
       if (!family->base_tys[i]->is_ppc_const_generalization)
         tail->all_closed = false;
-    if (!tail->all_closed)
-      continue;
     tail->table = family->table_var;
+    tail->fallback = family->default_fn;
     tail->function_ty = ppc_generic_func_type(family);
     tail->bases = family->base_tys;
     tail->arity = family->ppc_param_count;
@@ -6498,8 +6562,10 @@ static PpcFunc *get_or_create_ppc_func(Token *name, Type *return_ty, Type *ppc_p
   fn->base_tys = ppc_base_ty_array(ppc_params, fn->ppc_param_count);
   fn->regular_params = copy_param_list(regular_params);
   fn->is_variadic = is_variadic;
-  for (int i = 0; i < fn->ppc_param_count; i++)
+  for (int i = 0; i < fn->ppc_param_count; i++) {
     ensure_ppc_count_var(fn->base_tys[i]);
+    remember_ppc_gen(fn->base_tys[i], name);
+  }
   fn->table_var =
     new_ppc_common_var(format("__ppc_%s_table", fn->name),
                        pointer_to(pointer_to(ppc_generic_func_type(fn))));
@@ -6943,6 +7009,7 @@ Obj *parse(Token *tok) {
   ppc_gens = NULL;
   ppc_nested_types = NULL;
   ppc_calls = NULL;
+  ppc_global_tags = NULL;
 
   while (tok->kind != TK_EOF) {
     if (equal(tok, "struct") && tok->next->kind == TK_IDENT &&

@@ -166,8 +166,8 @@ struct Obj {
   StringArray refs;
 };
 
-// A read-only snapshot for LLVM dispatch metadata. An open/opaque family
-// contributes only its name and all_closed=false, never fixed coordinates.
+// Read-only LLVM metadata snapshot. Non-closed views retain registry details;
+// their coordinates are usable only after resolving all bases as closed.
 typedef struct PpcDispatchHandlerInfo PpcDispatchHandlerInfo;
 struct PpcDispatchHandlerInfo {
   PpcDispatchHandlerInfo *next;
@@ -188,6 +188,7 @@ struct PpcDispatchInfo {
   PpcDispatchInfo *next;
   char *name;
   Obj *table;
+  Obj *fallback;
   Type *function_ty;
   Type **bases;
   int arity;
@@ -197,6 +198,26 @@ struct PpcDispatchInfo {
 };
 
 PpcDispatchInfo *ppc_dispatch_info(void);
+
+// Descriptive LLVM metadata for the closed-program service-state pass.
+// Ordinary compilation retains the runtime initializers.
+typedef struct PpcTypeInfo PpcTypeInfo;
+struct PpcTypeInfo {
+  PpcTypeInfo *next;
+  Type *ty;
+  PpcDispatchRuntimeInfo *runtime;
+};
+
+typedef struct PpcGlobalTagInfo PpcGlobalTagInfo;
+struct PpcGlobalTagInfo {
+  PpcGlobalTagInfo *next;
+  Obj *var;
+  Obj *fn;
+  bool all_closed;
+};
+
+PpcTypeInfo *ppc_type_info(void);
+PpcGlobalTagInfo *ppc_global_tag_info(void);
 
 // Global variable can be initialized either by a constant expression
 // or a pointer to another global variable. This struct represents the
@@ -409,6 +430,7 @@ struct Type {
   bool is_ppc_pointer_generalization;
   bool is_ppc_union_generalization;
   bool is_ppc_const_generalization;
+  bool ppc_union_has_explicit_storage;
   int ppc_union_payload_size;
   int ppc_union_payload_align;
   Member *ppc_default_spec;

@@ -158,7 +158,7 @@ def build(args, directory):
         if path.suffix in ('.h', '.c'):
             shutil.copyfile(path, source/path.name)
             provenance[path.name] = dict(origin=str(path.relative_to(root)), sha256=digest(path), test_harness=True)
-    for name in ('llvm-life-bench.py', 'llvm_bench.py', 'ppc-static-dispatch.py', 'ppc-dispatch-report.py'):
+    for name in ('llvm-life-bench.py', 'llvm_bench.py', 'ppc-static-dispatch.py', 'ppc-static-state.py', 'ppc-close-types.py', 'ppc-dispatch-report.py'):
         shutil.copyfile(root/'cmake'/name, directory/'tools'/name)
     versions = {name: dict(path=getattr(args, 'llvm_'+name), version=run(getattr(args, 'llvm_'+name), '--version'))
                 for name in ('as', 'opt', 'llc', 'link')}

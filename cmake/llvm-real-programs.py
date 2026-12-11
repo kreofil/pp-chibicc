@@ -63,7 +63,7 @@ def report(directory, info):
     for case in info['cases']:
         for variant, row in case['variants'].items():
             lines.append('| {} | {} | {} | {} | {} | {} |'.format(
-                case['name'], variant, row['execution'], row['text_bytes'],
+                case['name'], variant, row['execution'], row['text_bytes'] if row['text_bytes'] is not None else '—',
                 ', '.join(row.get('selected_families', [])) or '—', row.get('removed_runtime', 0)))
     lines += ['', 'Открытые обобщения остаются открытыми. Для них закрытая сборка '
               'может оптимизировать общий IR, но не замораживает таблицы.', '',
@@ -178,11 +178,18 @@ def main():
         matrix = json.loads(matrices.read_text())
         # Save the combined IR before O2 so removed support can be inspected.
         frozen = folder/'closed.ll'
-        run([compiler, '--closed-program', '-S', '-emit-llvm', *raw, '-o', frozen], folder/'freeze', env)
-        closure = json.loads(Path(str(frozen)+'.closed.json').read_text())
+        rejection = "missing required PPC handlers for 'Print': 1 of 3 combinations"
+        freeze = run([compiler, '--closed-program', '-S', '-emit-llvm', *raw, '-o', frozen],
+                     folder/'freeze', env, status=1 if expected is None else 0)
+        closure = None if expected is None else json.loads(Path(str(frozen)+'.closed.json').read_text())
         selected = ['Print'] if name == 'spec-param-covered' else []
         removed = 6 if selected else 0
-        if closure['selected_families'] != selected or len(closure['audit']['removed_runtime']) != removed:
+        if expected is None:
+            if rejection not in freeze.stderr or '(Figure.void)' not in freeze.stderr:
+                raise RuntimeError('wrong closed-build diagnostic for '+name)
+            if frozen.exists() or Path(str(frozen)+'.closed.json').exists():
+                raise RuntimeError('rejected incomplete program produced closed IR')
+        elif closure['selected_families'] != selected or len(closure['audit']['removed_runtime']) != removed:
             raise RuntimeError('unexpected closure result for '+name)
         if selected:
             text = frozen.read_text()
@@ -203,14 +210,25 @@ def main():
                                     env=env, text=True, capture_output=True, timeout=90)
             (folder/'required.stderr').write_text(result.stderr)
             (folder/'required.command.json').write_text(json.dumps(result.args, indent=2)+'\n')
-            if result.returncode == 0 or 'Print (incomplete)' not in result.stderr:
+            if result.returncode == 0 or rejection not in result.stderr or '(Figure.void)' not in result.stderr:
                 raise RuntimeError('explicitly requiring incomplete Print must fail at build time')
         record = dict(name=name, sources=[str(p.relative_to(source)) for p in sources],
                       adaptation=name in ('spec-param-covered', 'spec-param-current-zero'), raw_matrices=matrix,
                       closure=closure, variants={})
         for variant, options in VARIANTS.items():
             exe = folder/(variant+'.exe')
-            run([compiler, *options, *flags, *sources, '-o', exe], folder/(variant+'-build'), env)
+            rejected = expected is None and variant.startswith('closed')
+            build = run([compiler, *options, *flags, *sources, '-o', exe],
+                        folder/(variant+'-build'), env, status=1 if rejected else 0)
+            if rejected:
+                if rejection not in build.stderr or '(Figure.void)' not in build.stderr:
+                    raise RuntimeError('wrong build diagnostic for '+variant)
+                if exe.exists() or Path(str(exe)+'.closed.json').exists():
+                    raise RuntimeError('rejected incomplete program produced an executable')
+                record['variants'][variant] = dict(execution='expected build rejection: Figure.void',
+                    text_bytes=None, file_bytes=None, selected_families=[], removed_runtime=0,
+                    build_stderr_sha256=hashlib.sha256(build.stderr.encode()).hexdigest())
+                continue
             result = run([exe], folder/(variant+'-run'), env,
                          status=-signal.SIGABRT if expected is None else 0)
             if expected is None:

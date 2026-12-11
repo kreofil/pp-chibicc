@@ -1,7 +1,161 @@
-# PPC extension snapshot 31
+# PPC extension snapshot 42
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+Repeatable --closed-archive=PATH includes every raw ppchibicc IR member of a
+regular GNU/BSD ar archive before whole-program analysis, including registration-
+only members without ordinary symbol references. Positional copies of declared
+archives and symlink aliases are consumed once. Closed archives may contain
+marked -c objects or raw .ll units; native/IR mixtures, thin archives, malformed
+containers, duplicate translation units and stale metadata fail before publishing
+outputs. Members are written only to generated temporary names, never their own
+archive paths; duplicate basenames retain distinct member indices. The manifest
+records archive hashes/all-member selection and original member identities/hashes.
+CMake now accepts STATIC libraries, including prebuilt imported STATIC targets,
+in ppchibicc_enable_closed_program and propagates --closed-archive transitively.
+Ordinary native C archives still link after IR transformation with their explicit
+C interface. The closed-archive example exercises building/importing IR libraries;
+tests cover native dependencies, transitive archives, completeness, all supported
+selected-open type forms and preserved output on errors. The IR-object marker,
+PPC source/object/registration ABI and ordinary compilation modes are unchanged.
+
+Closed executables can link ordinary C ELF objects, archives and shared libraries
+(including versioned .so names), -L/-l and bounded rpath/archive-group linker
+options after the combined PPC object. Repeatable --closed-c-function=NAME and
+--closed-c-data=NAME declare the project's external C interface; missing, invalid,
+reserved __ppc_ and wrong-kind declarations remain errors. These are build-author
+assertions that native inputs add no PPC registrations, not binary inspection.
+All PPC definitions/registrations must still be supplied as raw IR. The manifest
+records the declared/used interface, hashes explicit native files and records
+native link arguments; libraries found through -l and their dependencies are not
+hashed. CMake exposes C_FUNCTIONS/C_DATA only on the final executable; ordinary
+STATIC/SHARED/OBJECT C targets are linked without enabling closed IR mode on them.
+The closed-c-library example checks a mixed integer/floating aggregate return,
+shared writable data, callbacks and sealed PPC dispatch. Native/archive/shared,
+O0/O2, CMake and output-preservation regressions cover the new boundary. The PPC
+source/object/registration ABI and ordinary linking semantics are unchanged.
+An explicitly declared C main can live in a native object and call exported PPC
+module functions; otherwise the entry definition must remain visible in IR.
+
+The closed-program runtime accepts libc tcgetattr, tcsetattr, select and system.
+No extra linker library is needed for these C/POSIX APIs. A PTY regression at
+O0/O2 checks terminal attributes, select/read input, restoration, system(NULL)
+and static PPC dispatch together. Unknown external symbols still require user
+IR, a declared plain-C interface or reviewed runtime support. PPC registrations
+must remain visible in the complete IR input set. Source/object/registration ABI
+is unchanged.
+
+--closed-type=-all expands to every PPC generalization described by the linked
+program, including source-const and opaque views. The ordinary selector all
+still means the literal struct tag all. CMake accepts TYPES -all; the table-mode
+example defaults to it and offers PPC_CLOSED_TYPES for explicit lists. Repeated
+selectors coalesce; named additions are still checked. Incomplete definitions,
+missing PPC metadata and unsupported requested closure remain errors; plain C
+without PPC types is a no-op. The compiler passes attached --type=VALUE arguments
+so a leading dash is preserved by argparse. JSON closed_type_selectors records
+the request; closed_types records the expanded names. Existing size/coverage
+limits and source const/object/registration ABI rules are unchanged.
+
+Explicit --closed-type closure now supports source-open union generalizations
+with sizeof storage, including mixed and repeated multimethods. An additive
+union-storage record in ppchibicc.state.v1 describes explicit reservation,
+effective capacity/alignment and payload offset. Every complete open-union
+view must supply this proof. Matching total object size/alignment alone is
+insufficient: padding can hide different reserves or payload offsets. Known
+const-union storage descriptions are also checked; older const IR without this
+record keeps its prior support. Equivalent type/numeric storage spellings are
+accepted by effective layout. JSON closed_program_types includes storage for
+newly closed unions. test/ppc-open-union covers values, arrays, copies, globals,
+allocation, 6x6 / 6x2 / 2x6x2 tables and opaque defaults. Frontend size/alignment
+limits, ordinary compilation, object/registration ABI and source const rules
+are unchanged. Source-open union without sizeof remains unsupported.
+
+Explicit --closed-type closure now accepts source-open nullptr generalizations.
+Their fixed pointer payload layout uses the same checked service-state and
+multimethod path as enum/case; no metadata, numbering or object ABI changes
+are needed. Pointer payloads, copies, global initialization and user allocation
+retain ordinary behavior. A nonzero specialization holding nullptr still has
+its specialization tag. Shared-header and separate-extension registrations
+coalesce as before; all participating open axes must be explicitly selected.
+test/ppc-open-nullptr covers typed/void pointers, pointer indirection, arrays,
+copies, null payloads, repeated and mixed multimethods, opaque defaults and
+packed/aligned/empty generalizations. CMake TYPES works unchanged. Sized union
+closure is described above; source-open unsized layouts remain deferred.
+
+Explicit source-open enum/case closure now supports multimethods. Every axis
+must be source-const or selected with --closed-type; an unselected open axis
+rejects the requested closure. Each TU-local coordinate is remapped separately
+and flattened in row-major order using final program extents. Repeated type
+axes, mixed const/open axes and three or more arguments use the same path.
+Actual registration writes are audited against the full tuple; defaults and
+error stubs preserve occupied slots. The complete Cartesian product must fit
+the static-table cell limit before auditing handler registration. Required coverage
+includes unused and zero-tag combinations. A concrete default may arrive from
+an opaque module before or after concrete registrations. CMake TYPES and the
+public flags are unchanged. test/ppc-open-multimethod exercises 4x4, 4x2 and
+4x2x4 matrices across modules. Source-open nullptr support is described above;
+unsized union layouts and ordinary compilation semantics are unchanged.
+
+An explicit --closed-program --closed-type=TAG can close a source-open enum or
+case registry across all supplied IR modules. Shared-header registrations merge
+by their common tag cells; layouts, zero aliases and payload descriptions must
+agree. The pass evaluates priority-101 registration in linked initializer order
+to preserve the existing numbering for that composition. It remaps TU-local
+handler coordinates, audits/fixes service cells and emits immutable handler
+tables, requiring complete unambiguous coverage (or a real default). Escaping
+state, missing metadata, unsupported effects and conflicting descriptions fail
+the requested build without replacing previous outputs. The initial step accepted
+named enum/case types used only by families with one polymorphic argument;
+multimethod support is described above. Source const semantics and
+ordinary/unspecified open registries are unchanged. Some source-
+open global-object tag constructors remain, using already fixed tag values.
+CMake TYPES selects registries on the final executable. JSON closed_types and
+audit.closed_program_types record the choice, final indices and covered families.
+
+Forward PPC declarations can participate in static closed-program dispatch.
+The optional ppchibicc.registry.v1 metadata retains family signatures, type
+identities/count bindings, handler registrations, runtime functions and error
+fallback targets for non-closed views. After linking, the closed-program pass
+matches opaque views to compatible complete const definitions in state metadata,
+even when the defining module contains no PPC functions. Required-handler
+coverage is then checked across all views. Static dispatch additionally requires
+the participating service state to be frozen; writable/escaping bindings retain
+runtime dispatch. Audited opaque allocators and error-stub initializers can be
+removed, but an error stub never counts as a concrete/default implementation.
+JSON audit opaque_resolutions lists resolved views and static_state readiness.
+Standalone reports remain conservative. Genuine open types, unknown layouts
+and legacy IR without registry metadata keep their prior behavior. No numeric
+encoding, registration ABI, ordinary code generation or CLI option changes.
+
+Closed-program compilation rejects missing required handlers when the complete
+closed family is described by the supplied metadata. The check covers tag zero
+and every multimethod coordinate, even unused combinations, and is independent
+of --closed-family selection and the static-table cell limit. Sparse registered
+indices establish coverage without enumerating oversized Cartesian products;
+diagnostics show up to eight missing named combinations. Individual -c units
+remain independently compilable; final build failures preserve previous output
+and report files. A concrete default supplied by any module still covers gaps.
+Unresolved open/opaque or inconsistent descriptions keep their runtime path;
+--closed-family can require a proof instead. JSON audit completeness_checks
+records successful proofs. Ordinary compilation and the dispatch ABI are
+unchanged.
+
+Closed-program LLVM builds now freeze const-type service state as well as
+dispatch tables. Separate ppchibicc.state.v1 metadata describes type layouts,
+shared counts/tags, get_spec_ptr bindings and generated initializers. The
+post-link pass checks agreement across units, including opaque users, and
+evaluates supported initializers with bounded storage/work. Counts and tags
+become static constants; get_spec_ptr uses one writable static tag array per
+type with stable addresses. Audited zero-initialized global objects receive
+their tags in data, preserving merged common definitions. Their generated
+constructors and registry allocators/destructors are removed. Open types,
+volatile accesses, nonzero object definitions, escaping service-cell addresses
+and unsupported side effects retain runtime support, with reasons in JSON.
+Ordinary native/LLVM compilation, tag numbering and the registration ABI are
+unchanged. Existing IR without service metadata retains its runtime state.
+No system linker changes are required; this step still requires source-closed
+(const) types, not source-open registries inferred from a whole program.
 
 Case generalizations now require an explicit type for every specialization
 declaration, including default and + extensions. Tag-only alternatives use
