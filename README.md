@@ -29,8 +29,9 @@ headers, commented original declarations, source maps and CMake/Make builds.
 Original files and translation-unit boundaries are preserved.
 Ordinary C records and typedef dependencies are checked across units before
 closing types; see the [named-type example](examples/source-close/named-types).
-[Fixed arrays](examples/source-close/fixed-arrays) are supported with literal
-bounds and compiler-checked extents during preparation.
+[Fixed arrays](examples/source-close/fixed-arrays) support literal and
+[enumerator bounds](examples/source-close/enum-arrays), with compiler-checked
+extents during preparation.
 [Recursive C records](examples/source-close/recursive-types) support pointer
 links with finite object layouts and cross-unit dependency checks.
 [C enumerations](examples/source-close/c-enums) include checked enumerator values

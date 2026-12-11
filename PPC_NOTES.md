@@ -19,7 +19,7 @@ validate the transformation before publication. Unresolved/opaque views, complex
 types, custom line directives, inline assembly and file/time-sensitive macros
 remain rejected. The existing --closed-program pass can build static handler
 tables from prepared sources; the separate static-state branch is not reused.
-68 integration tests cover analysis, preparation, separate native/LLVM linking,
+77 integration tests cover analysis, preparation, separate native/LLVM linking,
 build systems and input preservation. PPC registration ABI is unchanged.
 
 Source closure now supports ordinary C records and one-name typedef chains in
@@ -37,10 +37,11 @@ sources and the PPC ABI are unchanged by this type-graph addition.
 
 Source closure accepts fixed arrays in common/case fields, ordinary C records
 and simple typedef chains, including multiple dimensions, arrays of records and
-pointers, and typed zero payloads. Bounds use positive integer literals (including
-parentheses and integer bases/suffixes), within the compiler's positive int
+pointers, and typed zero payloads. Bounds use integer literals or earlier
+supported enumerators (including parentheses and one unary sign), with a positive
+result within the compiler's positive int
 dimension/product range. Preprocessed macro bounds work in ordinary C types;
-expression/name-dependent/incomplete/zero/VLA bounds and complex declarators
+general-expression/variable-dependent/incomplete/zero/VLA bounds and complex declarators
 remain blocked. Reports include direct array_bounds, C-node arrays and per-unit
 sizeof conditions. Before publication, temporary native compilation checks each
 dimension with sizeof-array/sizeof-element, including borrowed specializations;
@@ -74,8 +75,7 @@ literals and general C expressions remain blocked. The graph includes enum
 types and enumerator-value nodes, tracking external and implicit dependencies
 through records and recursive components. Reports retain enum_values, per-view
 values and enum_value_checks. Temporary native probes verify values without
-executing user code or replaying forced headers/macros. Enum identifiers in array
-bounds remain a later step. The c-enums multi-file example runs natively, in
+executing user code or replaying forced headers/macros. The c-enums multi-file example runs natively, in
 LLVM O0/O2 and closed mode; checks include cross-unit value mismatches, int
 boundaries, late macros, isolation, forced headers and a 1100-enumerator chain.
 
@@ -87,6 +87,21 @@ token spelling/source pointers for diagnostics. This fixes negative .loc lines
 in prepared copies after line remapping; test/line.c covers object, nested,
 function-like and __LINE__ macros with decreasing line numbers. Runtime macro
 values and the PPC ABI are unchanged.
+
+Source closure resolves enumerator array bounds in PPC common/case fields,
+ordinary C records and typedef chains. Resolution uses the original declaration
+context; all borrowed bound constants must also be visible before every closure
+definition. Bounds keep their source spelling, with resolved array_bounds and
+array_references in reports. Constant dependencies join the type graph and are
+always value edges, including arrays of pointers, so changes propagate through
+aliases and recursive components across units. Existing sizeof and enumerator
+probes verify the final copies; macro interference at the new inclusion site
+fails whole-token comparison. General bound arithmetic remains blocked. New
+tests cover direct/typedef/multidimensional/named-zero forms, unary signs,
+cross-unit mismatches, late constants, forced headers, macro contexts, byte-size
+overflow, original-tree isolation and native/LLVM O0/O2/closed compilation. The
+enum-arrays multi-file example and CMake/Make instructions are included. This
+utility addition changes no compiler source or PPC ABI.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies

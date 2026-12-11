@@ -124,6 +124,166 @@ int from_extra(void) {
                  for name in ('main.ppc', 'extra.ppc', 'types.pph')}
         return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
 
+    def prepare_enum_array_fixture(self):
+        example = options.source_dir/'examples/source-close/enum-arrays'
+        paths = {name: self.source('enum-arrays/'+name, (example/name).read_text())
+                 for name in ('main.ppc', 'extra.ppc', 'types.pph')}
+        return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
+
+    def test_prepare_enum_array_graph_and_isolation(self):
+        files, header = self.prepare_enum_array_fixture()
+        before = {path: path.read_bytes() for path in [*files, header]}
+        original = self.root/'enum-array-original'
+        run(options.compiler, *files, '-o', original)
+        self.assertEqual('enum array bounds OK\n', run(original).stdout)
+        self.analyze(*files, extra=['--prepare'])
+        group = self.report()['generalizations'][0]
+        self.assertEqual('candidate', group['status'])
+        definition = next(o for o in group['observations'] if not o['extension'])
+        self.assertEqual([2, 3], definition['members'][0]['array_bounds'])
+        self.assertEqual(['enumerator COLUMNS', 'enumerator ROWS'], definition['members'][0]['array_references'])
+        nodes = {n['name']: n for n in group['type_dependencies']['nodes']}
+        self.assertEqual(['enumerator ROWS'], nodes['typedef Children']['value_requires'])
+        self.assertEqual(['typedef Node'], nodes['typedef Children']['pointer_requires'])
+        self.assertEqual(['enumerator COLUMNS'], nodes['typedef Row']['requires'])
+        self.assertTrue(all(unit['array_bound_checks'] and len(unit['enum_value_checks']) == 4
+                            for unit in self.report()['preparation']['units']))
+        generated = self.output/self.report()['preparation']['type_headers']['Data']
+        self.assertIn('ROWS', generated.read_text())
+        self.assertIn('COLUMNS', generated.read_text())
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        self.assertEqual(run(original).stdout, run(self.compile_prepared('enum-array-native')).stdout)
+        other = self.root/'enum-array-analysis'
+        run(sys.executable, self.tool, '--project', self.output/'prepared-project.json', '--out', other)
+        self.assertEqual(1, json.loads((other/'report.json').read_text())['summary']['already-closed'])
+        (self.root/'enum-arrays').rename(self.root/'enum-arrays-hidden')
+        self.assertEqual('enum array bounds OK\n', run(self.compile_prepared('enum-array-isolated')).stdout)
+
+    def test_enum_array_bounds_parentheses_signs_and_named_zero(self):
+        source = self.source('enum-array-forms.ppc', '''enum { NEG=-3, COUNT=3, ROWS=2, ALIAS=COUNT };
+typedef int Row[COUNT];
+struct Choice { char label[ALIAS]; } enum { one };
+struct Data {} case {
+ default char origin[(COUNT)];
+ int matrix[(ROWS)][+COUNT];
+ Row rows[ROWS];
+ int inverse[-NEG];
+ int *pointers[COUNT];
+};
+int main(void) {
+ struct Choice.one choice; choice.label[2]=4;
+ struct Data.origin zero; zero.origin[2]=5;
+ struct Data.matrix matrix; matrix.matrix[1][2]=6;
+ struct Data.inverse inverse; inverse.inverse[2]=7;
+ return choice.label[2]!=4 || zero.origin[2]!=5 || matrix.matrix[1][2]!=6 || inverse.inverse[2]!=7;
+}
+''')
+        self.analyze(source, extra=['--prepare'])
+        run(self.compile_prepared())
+        data = next(g for g in self.report()['generalizations'] if g['name'] == 'Data')
+        fields = {f['name']: f for f in data['observations'][0]['members']}
+        self.assertEqual([3], fields['inverse']['array_bounds'])
+        self.assertEqual(['enumerator NEG'], fields['inverse']['array_references'])
+
+    def test_enum_array_mismatches_in_direct_typedef_and_recursive_views(self):
+        declarations = [
+            'struct Data {} case { int values[COUNT]; };',
+            'typedef int Row[COUNT]; struct Data {} case { Row values; };',
+            'typedef struct Node Node; typedef Node *Children[COUNT]; '
+            'struct Node { int value; Children child; }; struct Data {} case { Node node; };',
+        ]
+        for i, declaration in enumerate(declarations):
+            with self.subTest(declaration=declaration):
+                self.source('enum-array-views.pph', 'enum { BASE=SIZE, COUNT=BASE };\n'+declaration+'\n')
+                self.source('left.ppc', '#include "enum-array-views.pph"\nint main(void){return 0;}\n')
+                self.source('right.ppc', '#include "enum-array-views.pph"\n')
+                project = self.source('enum-array-views.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+                    dict(file='left.ppc', arguments=['-DSIZE=3']), dict(file='right.ppc', arguments=['-DSIZE=4'])])))
+                self.analyze(extra=['--project', project])
+                group = self.report()['generalizations'][0]
+                self.assertEqual('blocked', group['status'])
+                self.assertIn('differs between views: enumerator COUNT', str(group['reasons']))
+                if i == 2:
+                    self.assertIn('differs between views: struct Node', str(group['reasons']))
+                before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+                self.analyze(extra=['--project', project, '--prepare'], expected=2)
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
+    def test_enum_array_extension_constant_must_precede_closure(self):
+        self.source('enum-array-early.pph', 'struct Data {} case { int value; };\n')
+        main = self.source('early.ppc', '#include "enum-array-early.pph"\nint main(void){return 0;}\n')
+        extra = self.source('late.ppc', '#include "enum-array-early.pph"\nenum { COUNT=3 };\nstruct Data + { int values[COUNT]; };\n')
+        run(options.compiler, main, extra, '-o', self.root/'enum-array-late-original')
+        self.analyze(main, extra)
+        group = self.report()['generalizations'][0]
+        self.assertEqual('blocked', group['status'])
+        self.assertIn('closure definition', str(group['reasons']))
+        self.assertIn('enumerator COUNT', str(group['reasons']))
+        self.analyze(main, extra, extra=['--prepare'], expected=2)
+
+    def test_enum_array_macro_context_preserves_binding_or_fails(self):
+        source = self.source('enum-array-late-macro.ppc', '''enum { COUNT=3 };
+struct Data {} case { int values[COUNT]; };
+#define COUNT 9
+int main(void){struct Data.values x; x.values[2]=7; return sizeof(x.values)!=12 || COUNT!=9 || x.values[2]!=7;}
+''')
+        self.analyze(source, extra=['--prepare'])
+        run(self.compile_prepared())
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        source = self.source('enum-array-early-macro.ppc', '''enum { COUNT=3 };
+#define COUNT 9
+struct Data {} case { int value; };
+#undef COUNT
+struct Data + { int values[COUNT]; };
+int main(void){return 0;}
+''')
+        run(options.compiler, source, '-o', self.root/'macro-context-original')
+        result = self.analyze(source, extra=['--prepare'], expected=2)
+        self.assertIn('prepared preprocessing differs', result.stderr)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
+    def test_enum_array_rejects_bad_values_and_unsupported_expressions(self):
+        for declaration, bound in [
+            ('enum { COUNT=0 };', 'COUNT'),
+            ('enum { COUNT=-1 };', 'COUNT'),
+            ('enum { COUNT=3 };', 'UNKNOWN'),
+            ('enum { COUNT=3 };', 'COUNT+1'),
+            ('enum { COUNT=3 };', 'sizeof(COUNT)'),
+            ('enum { MIN=-2147483648 };', '-MIN'),
+            ('enum { ROWS=2, COLUMNS=2147483647 };', 'ROWS][COLUMNS'),
+            ('enum { COUNT=1 << 2 };', 'COUNT'),
+            ('int COUNT;', 'COUNT'),
+        ]:
+            with self.subTest(bound=bound, declaration=declaration):
+                source = self.source('enum-array-bad.ppc', declaration+'\nstruct Data {} case { int values['+bound+']; };\n')
+                self.analyze(source)
+                self.assertEqual('blocked', self.report()['generalizations'][0]['status'])
+                self.analyze(source, extra=['--prepare'], expected=2)
+
+    def test_enum_array_byte_size_overflow_preserves_previous_result(self):
+        good = self.source('enum-array-good.ppc', 'enum { COUNT=3 };\nstruct Data {} case { long values[COUNT]; };\n')
+        self.analyze(good, extra=['--prepare'])
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        for declaration in ['struct Data {} case { long values[COUNT]; };',
+                            'typedef long Row[COUNT]; struct Data {} case { Row values; };']:
+            with self.subTest(declaration=declaration):
+                source = self.source('enum-array-overflow.ppc', 'enum { COUNT=1073741825 };\n'+declaration+'\n')
+                result = self.analyze(source, extra=['--prepare'], expected=2)
+                self.assertIn('did not validate', result.stderr)
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
+    def test_enum_array_forced_header(self):
+        self.source('enum-array-forced.pph', 'enum { COUNT=3 };\ntypedef int Row[COUNT];\n'
+            'typedef struct Data { char name[COUNT]; } case { Row row; } Data;\n')
+        self.source('enum-array-forced.ppc', 'Data + { int values[COUNT]; };\n'
+            'int main(void){Data.values x; x.values[2]=7; return x.values[2]!=7;}\n')
+        project = self.source('enum-array-forced.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+            dict(file='enum-array-forced.ppc', arguments=['-include', 'enum-array-forced.pph'])])))
+        self.analyze(extra=['--project', project, '--prepare'])
+        self.assertEqual(['(COUNT) == (3)'], self.report()['preparation']['units'][0]['enum_value_checks'])
+        run(self.compile_prepared())
+
     def test_prepare_c_enums_graph_values_and_isolation(self):
         files, header = self.prepare_enum_fixture()
         before = {path: path.read_bytes() for path in [*files, header]}
@@ -242,15 +402,17 @@ struct Data {} case { Node node; };
                 self.assertEqual('blocked', self.report()['generalizations'][0]['status'])
                 self.analyze(source, extra=['--prepare'], expected=2)
 
-    def test_c_enum_names_in_array_bounds_remain_explicitly_blocked(self):
+    def test_c_enum_names_in_array_bounds_and_typedefs(self):
         for declaration in ['struct Data {} case { int values[COUNT]; };',
                             'typedef int Row[COUNT]; struct Data {} case { Row values; };']:
             with self.subTest(declaration=declaration):
-                source = self.source('enum-array-bound.ppc', 'enum { COUNT=3 };\n'+declaration+'\n')
-                self.analyze(source)
+                source = self.source('enum-array-bound.ppc', 'enum { COUNT=3 };\n'+declaration+
+                    '\nint main(void){struct Data.values x; x.values[COUNT-1]=7; return x.values[2]!=7;}\n')
+                self.analyze(source, extra=['--prepare'])
                 group = self.report()['generalizations'][0]
-                self.assertEqual('blocked', group['status'])
-                self.assertIn('array bound needs a positive integer literal', str(group['reasons']))
+                self.assertEqual('candidate', group['status'])
+                self.assertIn('enumerator COUNT', str(group['type_dependencies']))
+                run(self.compile_prepared())
 
     def test_c_enum_value_probe_uses_original_binding_before_late_macro(self):
         source = self.source('enum-macro.ppc', '''enum Color { RED=1, GREEN };
@@ -867,6 +1029,20 @@ int main(void) {
                 if mode == 'closed':
                     report = json.loads(Path(str(exe)+'.closed.json').read_text())
                     self.assertEqual(['code'], report['selected_families'])
+                    self.assertTrue(report['optimization_applied'])
+
+    def test_prepare_enum_array_bounds_with_llvm_and_static_tables(self):
+        env = self.llvm_environment()
+        files, _ = self.prepare_enum_array_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        for mode, flags in [('O0', ['--backend=llvm', '-O0']), ('O2', ['--backend=llvm', '-O2']),
+                            ('closed', ['--closed-program', '-O2'])]:
+            with self.subTest(mode=mode):
+                exe = self.compile_prepared('enum-arrays-'+mode, flags, env)
+                self.assertEqual('enum array bounds OK\n', run(exe).stdout)
+                if mode == 'closed':
+                    report = json.loads(Path(str(exe)+'.closed.json').read_text())
+                    self.assertEqual(['total'], report['selected_families'])
                     self.assertTrue(report['optimization_applied'])
 
     def test_prepare_static_tables_with_existing_llvm_pass(self):

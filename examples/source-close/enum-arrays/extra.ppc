@@ -1,0 +1,46 @@
+#include "types.pph"
+
+Data + { Matrix matrix; Node tree; int *pointers[ROWS]; };
+static int sum_tree(Node *node) {
+  if (!node) return 0;
+  int sum = node->value;
+  for (int i=0; i<ROWS; i++) sum += sum_tree(node->child[i]);
+  return sum;
+}
+int total<Data *value>(void) { return -1; }
+int total<Data.numbers *value>(void) {
+  int sum = value->label[0];
+  for (int row=0; row<ROWS; row++)
+    for (int column=0; column<COLUMNS; column++) sum += value->numbers[row][column];
+  return sum;
+}
+int total<Data.matrix *value>(void) {
+  int sum = value->label[0];
+  for (int row=0; row<ROWS; row++)
+    for (int column=0; column<COLUMNS; column++) sum += value->matrix[row][column];
+  return sum;
+}
+int total<Data.tree *value>(void) { return value->label[0] + sum_tree(&value->tree); }
+int total<Data.pointers *value>(void) {
+  return value->label[0] + *value->pointers[0] + *value->pointers[1];
+}
+
+int from_extra(void) {
+  Data.matrix matrix;
+  matrix.label[0] = 3;
+  int next = 1;
+  for (int row=0; row<ROWS; row++)
+    for (int column=0; column<COLUMNS; column++) matrix.matrix[row][column] = next++;
+  Node left = {2, {0, 0}}, right = {3, {0, 0}};
+  Data.tree tree;
+  tree.label[0] = 4;
+  tree.tree.value = 1;
+  tree.tree.child[0] = &left;
+  tree.tree.child[1] = &right;
+  int left_value=10, right_value=11;
+  Data.pointers pointers;
+  pointers.label[0] = 5;
+  pointers.pointers[0] = &left_value;
+  pointers.pointers[1] = &right_value;
+  return total<&matrix>() + total<&tree>() + total<&pointers>();
+}

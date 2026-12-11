@@ -302,35 +302,32 @@ def integer_literal(word):
     return int(digits, base), suffix
 
 
-def fixed_array_bounds(suffix):
-    """Accept literal fixed bounds without evaluating C expressions in Python."""
-    bounds, issues, i, count = [], [], 0, 1
+def fixed_array_bounds(suffix, constants=None):
+    """Resolve literal/enumerator bounds without evaluating general C expressions."""
+    bounds, references, issues, i, count = [], [], [], 0, 1
     while i < len(suffix) and suffix[i] == '[':
         end = i+1
         while end < len(suffix) and suffix[end] != ']':
             end += 1
         if end == len(suffix):
-            return bounds, ['unterminated array declarator']
+            return bounds, references, ['unterminated array declarator']
         expression = suffix[i+1:end]
-        literal = expression
-        while len(literal) >= 3 and literal[0] == '(' and literal[-1] == ')':
-            literal = literal[1:-1]
-        parsed = integer_literal(literal[0]) if len(literal) == 1 else None
-        if parsed is None:
-            issues.append('array bound needs a positive integer literal: '+' '.join(expression))
-        else:
-            value = parsed[0]
+        try:
+            value, required = enum_initializer(expression, constants or {})
+            references.extend(required)
             count *= value
             if not 0 < value <= 2147483647 or not 0 < count <= 2147483647:
                 issues.append('array dimensions exceed the supported positive int range')
             bounds.append(value)
+        except AnalysisError:
+            issues.append('array bound needs a positive integer literal or an earlier supported enumerator: '+' '.join(expression))
         i = end+1
     if i != len(suffix):
         issues.append('function/attributed declarator needs semantic analysis: '+' '.join(suffix[i:]))
-    return bounds, issues
+    return bounds, sorted(set(references)), issues
 
 
-def members(kind, values):
+def members(kind, values, constants=None):
     result, issues = [], []
     if kind == 'enum':
         for chunk in split_groups(values, ','):
@@ -377,10 +374,11 @@ def members(kind, values):
                 continue
             name = declarator[j]
             typename = ' '.join(base+declarator[:j]+declarator[j+1:])
-            bounds, array_issues = fixed_array_bounds(declarator[j+1:])
+            bounds, array_references, array_issues = fixed_array_bounds(declarator[j+1:], constants)
             issues.extend(array_issues)
             result.append(dict(name=name, type=typename, default=is_default,
                                spelling=base+declarator, references=references, array_bounds=bounds,
+                               array_references=array_references,
                                indirect='*' in declarator[:j]))
         if is_default and len(split_groups(rest[i:], ',')) != 1:
             issues.append('default must describe one zero alternative')
@@ -520,10 +518,11 @@ class CTypeIndex:
                 if kind == 'enum':
                     self.index_enum(tokens, head, body, end, tag, typedef)
                     return
-                fields, issues = members('case', values[body+1:end])
-                references = [ref for field in fields for ref in field['references']]
+                fields, issues = members('case', values[body+1:end], self.constants)
+                references = [ref for field in fields for ref in field['references']+field['array_references']]
                 pointers = [ref for field in fields if field['indirect'] for ref in field['references']]
-                values_required = [ref for field in fields if not field['indirect'] for ref in field['references']]
+                values_required = ([ref for field in fields if not field['indirect'] for ref in field['references']]+
+                                   [ref for field in fields for ref in field['array_references']])
                 arrays = [dict(member=field['name'], bounds=field['array_bounds']) for field in fields if field['array_bounds']]
                 if any(field['default'] for field in fields):
                     issues.append('default fields in C records need semantic analysis')
@@ -539,13 +538,15 @@ class CTypeIndex:
                     self.add('typedef '+alias, 'record', tokens, references, issues, arrays, pointers, values_required)
                 return
         if typedef and values[-1] == ';':
-            fields, issues = members('case', values[1:])
+            fields, issues = members('case', values[1:], self.constants)
             if len(fields) != 1:
                 issues.append('multiple typedef declarators need semantic analysis')
             for field in fields:
                 arrays = [dict(bounds=field['array_bounds'])] if field['array_bounds'] else []
-                self.add('typedef '+field['name'], 'typedef', tokens, field['references'], issues, arrays,
-                         field['references'] if field['indirect'] else [], [] if field['indirect'] else field['references'])
+                self.add('typedef '+field['name'], 'typedef', tokens,
+                         field['references']+field['array_references'], issues, arrays,
+                         field['references'] if field['indirect'] else [],
+                         ([] if field['indirect'] else field['references'])+field['array_references'])
         elif values[-1] == ';':
             # An unsupported prefix such as _Alignas must not be dropped when
             # a referenced record is indexed. Bare forward declarations simply
@@ -554,6 +555,16 @@ class CTypeIndex:
                 if values[i] in {'struct', 'union', 'enum'} and identifier(values[i+1]) and values[i+2] == '{':
                     self.add(' '.join(values[i:i+2]), 'record', tokens, [],
                              ['C record prefix/attributes need semantic analysis'])
+
+    def constants_before(self, site):
+        result = {}
+        for name, nodes in self.nodes.items():
+            if name.startswith('enumerator '):
+                visible = [node for node in nodes if node['end'] <= site]
+                if visible:
+                    node = visible[-1]
+                    result[name[11:]] = node['constant_value'] if not node['issues'] else None
+        return result
 
     def resolve(self, name, site):
         # Build a flat graph: recursive records must never become recursive
@@ -655,7 +666,8 @@ def c_type_components(graph):
 
 def type_dependencies(ordered, parsed_members, indexes):
     """Check original bindings and every planned inclusion site, across units."""
-    roots = sorted({ref for _, _, fields in parsed_members for field in fields for ref in field.get('references', [])})
+    roots = sorted({ref for _, _, fields in parsed_members for field in fields
+                    for ref in field.get('references', [])+field.get('array_references', [])})
     result, reasons, fingerprints, visited, recursive_groups = {}, [], {}, set(), {}
 
     def record(nodes, unit):
@@ -686,7 +698,8 @@ def type_dependencies(ordered, parsed_members, indexes):
             if view not in entry['views']:
                 entry['views'].append(view)
 
-    sites = [(unit, declaration, sorted({ref for field in fields for ref in field.get('references', [])}), 'original')
+    sites = [(unit, declaration, sorted({ref for field in fields
+              for ref in field.get('references', [])+field.get('array_references', [])}), 'original')
              for unit, declaration, fields in parsed_members]
     sites += [(unit, declaration, roots, 'closure definition') for unit, declaration in ordered if not declaration.extension]
     for unit, declaration, references, role in sites:
@@ -937,7 +950,8 @@ def analyze(observations, type_indexes):
             reasons.extend(declaration.issues)
             if declaration.scope != 'global':
                 reasons.append('local/scoped generalizations require semantic identity analysis')
-            parsed, issues = members('enum' if group['kind'] == 'enum' else 'case', declaration.items)
+            constants = type_indexes[unit].constants_before(declaration.tokens[0].start)
+            parsed, issues = members('enum' if group['kind'] == 'enum' else 'case', declaration.items, constants)
             if issues:
                 complete = False
             reasons.extend(issues)
@@ -948,7 +962,7 @@ def analyze(observations, type_indexes):
                 errors.append('default must be the single first zero alternative')
             common = []
             if declaration.common and group['kind'] in ('enum', 'case'):
-                common, issues = members('case', declaration.common)
+                common, issues = members('case', declaration.common, constants)
                 reasons.extend(issues)
             parsed_members.append((unit, declaration, common+parsed))
             names = []
