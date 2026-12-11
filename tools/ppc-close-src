@@ -303,7 +303,7 @@ def integer_literal(word):
 
 
 def fixed_array_bounds(suffix, constants=None):
-    """Resolve literal/enumerator bounds without evaluating general C expressions."""
+    """Resolve the supported integer-expression subset; native probes verify sizes."""
     bounds, references, issues, i, count = [], [], [], 0, 1
     while i < len(suffix) and suffix[i] == '[':
         end = i+1
@@ -319,8 +319,9 @@ def fixed_array_bounds(suffix, constants=None):
             if not 0 < value <= 2147483647 or not 0 < count <= 2147483647:
                 issues.append('array dimensions exceed the supported positive int range')
             bounds.append(value)
-        except AnalysisError:
-            issues.append('array bound needs a positive integer literal or an earlier supported enumerator: '+' '.join(expression))
+        except AnalysisError as error:
+            issues.append('array bound needs a positive integer literal or constant expression: '+
+                          ' '.join(expression)+' ('+str(error)+')')
         i = end+1
     if i != len(suffix):
         issues.append('function/attributed declarator needs semantic analysis: '+' '.join(suffix[i:]))
@@ -385,25 +386,158 @@ def members(kind, values, constants=None):
     return result, issues
 
 
+@dataclass(frozen=True)
+class CInteger:
+    """LP64 int/long value. No host-Python arithmetic escapes C conversions."""
+    value: int
+    bits: int = 32
+    unsigned: bool = False
+
+    def convert(self, bits, unsigned):
+        value = self.value % (1 << bits)
+        if not unsigned and value >= 1 << (bits-1):
+            value -= 1 << bits
+        return CInteger(value, bits, unsigned)
+
+    def result(self, value):
+        if not self.unsigned and not -(1 << (self.bits-1)) <= value < 1 << (self.bits-1):
+            raise AnalysisError('signed integer overflow')
+        return CInteger(value, self.bits, self.unsigned).convert(self.bits, self.unsigned)
+
+
+def constant_literal(word):
+    try:
+        parsed = integer_literal(word)
+    except ValueError as error:
+        raise AnalysisError('integer literal exceeds 64 bits') from error
+    if parsed is None:
+        raise AnalysisError('expected an integer literal or earlier supported enumerator: '+word)
+    value, suffix = parsed
+    unsigned, long = 'u' in suffix.lower(), 'l' in suffix.lower()
+    decimal = not word.startswith('0')
+    if unsigned:
+        bits = 64 if long or value >= 1 << 32 else 32
+    elif decimal:
+        bits = 64 if long or value >= 1 << 31 else 32
+    elif long:
+        bits, unsigned = 64, value >= 1 << 63
+    else:
+        bits = 64 if value >= 1 << 32 else 32
+        unsigned = value >= 1 << (bits-1)
+    if value >= 1 << (bits if unsigned else bits-1):
+        raise AnalysisError('integer literal exceeds its supported C type')
+    return CInteger(value, bits, unsigned)
+
+
+def common_integers(left, right):
+    bits = max(left.bits, right.bits)
+    unsigned = ((left.bits == bits and left.unsigned) or
+                (right.bits == bits and right.unsigned))
+    return left.convert(bits, unsigned), right.convert(bits, unsigned)
+
+
+class IntegerExpression:
+    # C precedence, all binary operators left associative. Casts, sizeof,
+    # conditional/comma/assignment expressions and non-integer literals stay out.
+    precedence = {'||': 1, '&&': 2, '|': 3, '^': 4, '&': 5,
+                  '==': 6, '!=': 6, '<': 7, '<=': 7, '>': 7, '>=': 7,
+                  '<<': 8, '>>': 8, '+': 9, '-': 9, '*': 10, '/': 10, '%': 10}
+
+    def __init__(self, tokens, known):
+        self.tokens, self.known, self.position, self.references = tokens, known, 0, set()
+
+    def peek(self):
+        return self.tokens[self.position] if self.position < len(self.tokens) else None
+
+    def expression(self, minimum=1, active=True, depth=0):
+        if depth > 128:
+            raise AnalysisError('integer expression nesting exceeds 128 levels')
+        word = self.peek()
+        if word is None:
+            raise AnalysisError('missing integer expression operand')
+        self.position += 1
+        if word in ('+', '-', '~', '!'):
+            left = self.expression(11, active, depth+1)
+            if word == '!':
+                left = CInteger(int(not left.value) if active else 0)
+            elif active:
+                left = left.result(-left.value if word == '-' else ~left.value if word == '~' else left.value)
+        elif word == '(':
+            left = self.expression(1, active, depth+1)
+            if self.peek() != ')':
+                raise AnalysisError('unbalanced or unsupported parenthesized integer expression')
+            self.position += 1
+        elif word in self.known:
+            value = self.known[word]
+            if value is None:
+                raise AnalysisError('enumerator has an unsupported value: '+word)
+            self.references.add('enumerator '+word)
+            left = CInteger(value)
+        else:
+            left = constant_literal(word)
+        while self.precedence.get(self.peek(), 0) >= minimum:
+            op = self.peek()
+            self.position += 1
+            needed = active and not (op == '&&' and not left.value or op == '||' and left.value)
+            right = self.expression(self.precedence[op]+1, needed, depth+1)
+            left = self.binary(op, left, right, active)
+        return left
+
+    @staticmethod
+    def binary(op, left, right, active):
+        if op in ('&&', '||'):
+            value = left.value and right.value if op == '&&' else left.value or right.value
+            return CInteger(int(bool(value)) if active else 0)
+        if op in ('<<', '>>'):
+            if not active:
+                return left.result(0)
+            if not 0 <= right.value < left.bits:
+                raise AnalysisError('shift count is outside the left operand width')
+            if op == '<<' and not left.unsigned and left.value < 0:
+                raise AnalysisError('left shift of a negative signed integer')
+            # Arithmetic signed right shift matches ppchibicc's x86-64 target.
+            return left.result(left.value << right.value if op == '<<' else left.value >> right.value)
+        left, right = common_integers(left, right)
+        comparison = op in ('==', '!=', '<', '<=', '>', '>=')
+        if not active:
+            return CInteger(0) if comparison else left.result(0)
+        a, b = left.value, right.value
+        if comparison:
+            value = {'==': a == b, '!=': a != b, '<': a < b, '<=': a <= b, '>': a > b, '>=': a >= b}[op]
+            return CInteger(int(value))
+        if op in ('/', '%'):
+            if not b:
+                raise AnalysisError('division by zero in integer constant expression')
+            if not left.unsigned and a == -(1 << (left.bits-1)) and b == -1:
+                raise AnalysisError('signed integer overflow in division')
+            quotient = abs(a)//abs(b)
+            if (a < 0) != (b < 0):
+                quotient = -quotient
+            return left.result(quotient if op == '/' else a-quotient*b)
+        if op == '+':
+            value = a+b
+        elif op == '-':
+            value = a-b
+        elif op == '*':
+            value = a*b
+        elif op == '&':
+            value = a & b
+        elif op == '|':
+            value = a | b
+        else:
+            value = a ^ b
+        return left.result(value)
+
+
 def enum_initializer(expression, known):
-    original, sign = expression, 1
-    while len(expression) >= 3 and expression[0] == '(' and expression[-1] == ')':
-        expression = expression[1:-1]
-    if expression and expression[0] in ('+', '-'):
-        sign = -1 if expression[0] == '-' else 1
-        expression = expression[1:]
-        while len(expression) >= 3 and expression[0] == '(' and expression[-1] == ')':
-            expression = expression[1:-1]
-    if len(expression) != 1:
-        raise AnalysisError('unsupported enum initializer: '+' '.join(original))
-    parsed = integer_literal(expression[0])
-    if parsed is not None:
-        if sign < 0 and 'u' in parsed[1].lower():
-            raise AnalysisError('negative unsigned enum initializer needs C expression analysis')
-        return sign*parsed[0], []
-    if expression[0] in known and known[expression[0]] is not None:
-        return sign*known[expression[0]], ['enumerator '+expression[0]]
-    raise AnalysisError('enum initializer needs an earlier supported enumerator: '+' '.join(original))
+    parser = IntegerExpression(expression, known)
+    try:
+        result = parser.expression()
+        if parser.peek() is not None:
+            raise AnalysisError('unsupported operator or extra token: '+parser.peek())
+        return result.value, sorted(parser.references)
+    except AnalysisError as error:
+        raise AnalysisError('unsupported enum initializer: '+' '.join(expression)+' ('+str(error)+')') from error
 
 
 class CTypeIndex:
@@ -1268,7 +1402,9 @@ def enum_value_checks(groups, unit):
 def prepare(compiler, target, output, units, files, groups, diagnostics, artifacts):
     blocked = [g['name'] for g in groups if g['status'] == 'blocked']
     if blocked or any(d['severity'] == 'error' for d in diagnostics):
-        raise AnalysisError('preparation requires resolved enum/case declarations; review analysis: '+', '.join(blocked))
+        details = ['  '+g['name']+': '+'; '.join(g['reasons']) for g in groups if g['status'] == 'blocked']
+        raise AnalysisError('preparation requires resolved enum/case declarations; review analysis: '+
+                            ', '.join(blocked)+('\n'+'\n'.join(details) if details else ''))
     selected = [g for g in groups if g['status'] == 'candidate']
     canonical, headers = {}, {}
     for group in selected:

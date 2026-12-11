@@ -1,0 +1,15 @@
+#ifndef EXPRESSION_ARRAY_TYPES
+#define EXPRESSION_ARRAY_TYPES
+enum { BASE_ROWS=1, ROWS=BASE_ROWS+1, COLUMNS=(1U<<ROWS)-1, LABEL_SIZE=COLUMNS*2+2 };
+typedef int Row[(1U<<ROWS)-1];
+typedef Row Matrix[BASE_ROWS+1];
+typedef struct Node Node;
+typedef Node *Children[BASE_ROWS+1];
+struct Node { int value; Children child; };
+
+typedef struct Data { char label[COLUMNS*2+2]; } case {
+  int numbers[BASE_ROWS+1][(1U<<ROWS)-1];
+} Data;
+int total<Data *value>(void) = 0;
+int from_extra(void);
+#endif

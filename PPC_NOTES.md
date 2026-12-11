@@ -19,7 +19,7 @@ validate the transformation before publication. Unresolved/opaque views, complex
 types, custom line directives, inline assembly and file/time-sensitive macros
 remain rejected. The existing --closed-program pass can build static handler
 tables from prepared sources; the separate static-state branch is not reused.
-77 integration tests cover analysis, preparation, separate native/LLVM linking,
+89 integration tests cover analysis, preparation, separate native/LLVM linking,
 build systems and input preservation. PPC registration ABI is unchanged.
 
 Source closure now supports ordinary C records and one-name typedef chains in
@@ -38,15 +38,15 @@ sources and the PPC ABI are unchanged by this type-graph addition.
 Source closure accepts fixed arrays in common/case fields, ordinary C records
 and simple typedef chains, including multiple dimensions, arrays of records and
 pointers, and typed zero payloads. Bounds use integer literals or earlier
-supported enumerators (including parentheses and one unary sign), with a positive
+supported integer constant expressions, with a positive
 result within the compiler's positive int
 dimension/product range. Preprocessed macro bounds work in ordinary C types;
-general-expression/variable-dependent/incomplete/zero/VLA bounds and complex declarators
+unsupported-expression/variable-dependent/incomplete/zero/VLA bounds and complex declarators
 remain blocked. Reports include direct array_bounds, C-node arrays and per-unit
 sizeof conditions. Before publication, temporary native compilation checks each
 dimension with sizeof-array/sizeof-element, including borrowed specializations;
 false conditions create duplicate switch labels. This catches byte-size overflow
-without evaluating C arithmetic in Python or executing user code. Probe sources
+without executing user code. Probe sources
 use preprocessed copies without replaying forced headers/macros. The fixed-arrays
 multi-file example runs natively, in LLVM O0/O2 and closed mode; tests cover
 isolation, macro/view mismatches, overflow/output preservation and CMake/Make.
@@ -69,9 +69,8 @@ Compiler source and the PPC ABI remain unchanged by this utility addition.
 
 Source closure accepts ordinary C enums with named or typedef-anonymous types,
 their aliases, common/case fields and literal-sized arrays. Supported values use
-implicit numbering, numeric integer literals or earlier enumerators, optionally
-parenthesized with one unary sign, within signed 32-bit int. Negative unsigned
-literals and general C expressions remain blocked. The graph includes enum
+implicit numbering or supported integer expressions using earlier enumerators,
+within signed 32-bit int. Unsupported C expressions remain blocked. The graph includes enum
 types and enumerator-value nodes, tracking external and implicit dependencies
 through records and recursive components. Reports retain enum_values, per-view
 values and enum_value_checks. Temporary native probes verify values without
@@ -96,12 +95,29 @@ array_references in reports. Constant dependencies join the type graph and are
 always value edges, including arrays of pointers, so changes propagate through
 aliases and recursive components across units. Existing sizeof and enumerator
 probes verify the final copies; macro interference at the new inclusion site
-fails whole-token comparison. General bound arithmetic remains blocked. New
+fails whole-token comparison. New
 tests cover direct/typedef/multidimensional/named-zero forms, unary signs,
 cross-unit mismatches, late constants, forced headers, macro contexts, byte-size
 overflow, original-tree isolation and native/LLVM O0/O2/closed compilation. The
 enum-arrays multi-file example and CMake/Make instructions are included. This
 utility addition changes no compiler source or PPC ABI.
+
+Source closure evaluates a bounded LP64 integer-expression subset in array
+bounds and ordinary C enum initializers: parentheses, unary + - ~ !, arithmetic,
+shifts, bitwise operations, comparisons and short-circuit logical operations.
+Typed 32/64-bit signed/unsigned conversions, modular unsigned arithmetic and C
+division/remainder rules avoid Python arithmetic differences. Signed overflow,
+division by zero and invalid shifts are rejected; nesting is limited to 128.
+Every referenced enumerator remains a graph dependency, including unevaluated
+logical operands and expressions whose final value cancels the dependency.
+Casts, sizeof, conditional/comma expressions, calls and non-integer literals
+stay blocked. Existing native sizeof/enum probes independently verify results
+before publication, including a regression that injects a wrong computed bound.
+The expression-arrays example exercises separate native/LLVM O0/O2/closed builds
+and generated CMake/Make projects without changing input files or the PPC ABI.
+The compiler's is_const_expr now includes ND_MOD, already handled by constant
+evaluation, so remainder-based global/record array bounds stay fixed arrays.
+test/arith.c covers negative operands and a genuinely variable remainder bound.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies

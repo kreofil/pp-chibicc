@@ -130,6 +130,161 @@ int from_extra(void) {
                  for name in ('main.ppc', 'extra.ppc', 'types.pph')}
         return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
 
+    def prepare_expression_fixture(self):
+        example = options.source_dir/'examples/source-close/expression-arrays'
+        paths = {name: self.source('expressions/'+name, (example/name).read_text())
+                 for name in ('main.ppc', 'extra.ppc', 'types.pph')}
+        return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
+
+    def test_integer_expression_c_arithmetic_and_precedence(self):
+        cases = [
+            ('COUNT+1', 4), ('2+3*4', 14), ('(2+3)*4', 20),
+            ('COUNT*2+1', 7), ('-5/2+4', 2), ('-5%2+4', 3), ('5%-2+2', 3),
+            ('1<<COUNT+1', 16), ('32>>1+2', 4), ('1|2&4', 1), ('7^3&1', 6),
+            ('~0U>>30', 3), ('(1U<<31)>>30', 2), ('(0U-1)>>30', 3),
+            ('(0xffffffff+2U)', 1), ('(0xffffffffffffffffULL+3)', 2),
+            ('(1L<<40)>>38', 4), ('((1UL<<63)>>62)', 2),
+            ('-1L+0xffffffffU-4294967291L', 3), ('(-8>>2)+5', 3),
+            ('0xffffffffU>1', 1), ('-1<1U', 0), ('-1L<1U', 1),
+            ('+ - -COUNT', 3), ('!0+!!COUNT', 2), ('~(-4)', 3),
+            ('(COUNT==3)&&(COUNT!=2)', 1), ('2>1==1', 1),
+            ('1 || 1/0', 1), ('(0 && (1<<-1))+1', 1),
+        ]
+        # Zero comparison results are shifted into the positive array range.
+        fields = ''.join(' int f'+str(i)+'[('+expr+')+1];\n' for i, (expr, _) in enumerate(cases))
+        source = self.source('expression-arithmetic.ppc', 'enum { COUNT=3 };\nstruct Data {} case {\n'+fields+'};\n')
+        self.analyze(source, extra=['--prepare'])
+        observed = self.report()['generalizations'][0]['observations'][0]['members']
+        self.assertEqual([[value+1] for _, value in cases], [f['array_bounds'] for f in observed])
+        # Each field checks both its positive byte size and its element count.
+        self.assertEqual(2*len(cases), len(self.report()['preparation']['units'][0]['array_bound_checks']))
+
+    def test_integer_expression_enum_initializers_and_dependencies(self):
+        source = self.source('expression-enums.ppc', '''enum { BASE=2, COUNT=BASE+1,
+ MASK=(1U<<COUNT)-1, WIDTH=(MASK&3)+1, NEG=-5/2, REST=-5%2 };
+typedef int Row[WIDTH+COUNT];
+struct Data { char label[COUNT+1]; } case { Row row; int values[(BASE+1)*2]; };
+int main(void){struct Data.row x; x.row[6]=7; return sizeof(x.row)!=28 || x.row[6]!=7 || NEG!=-2 || REST!=-1;}
+''')
+        self.analyze(source, extra=['--prepare'])
+        nodes = {n['name']: n for n in self.report()['generalizations'][0]['type_dependencies']['nodes']}
+        self.assertEqual(['enumerator BASE'], nodes['enumerator COUNT']['requires'])
+        self.assertEqual(['enumerator COUNT'], nodes['enumerator MASK']['requires'])
+        self.assertEqual(['enumerator COUNT', 'enumerator WIDTH'], nodes['typedef Row']['requires'])
+        self.assertEqual(7, nodes['enumerator MASK']['value'])
+        run(self.compile_prepared())
+
+    def test_integer_expression_invalid_arithmetic_preserves_output(self):
+        good = self.source('expression-good.ppc', 'struct Data {} case { int values[2+1]; };\n')
+        self.analyze(good, extra=['--prepare'])
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        cases = [
+            ('1/0', 'division by zero'), ('4%0', 'division by zero'),
+            ('2147483647+1', 'signed integer overflow'), ('-(-2147483647-1)', 'signed integer overflow'),
+            ('50000*50000', 'signed integer overflow'), ('(-2147483647-1)/-1', 'overflow in division'),
+            ('(-2147483647-1)%-1', 'overflow in division'),
+            ('1<<-1', 'shift count'), ('1>>32', 'shift count'), ('1UL<<64', 'shift count'),
+            ('1<<31', 'signed integer overflow'), ('-1<<1', 'negative signed integer'),
+            ('9223372036854775807L+1', 'signed integer overflow'),
+            ('18446744073709551616ULL', 'exceeds'), ('9223372036854775808', 'exceeds'),
+        ]
+        for expr, reason in cases:
+            with self.subTest(expression=expr):
+                source = self.source('expression-bad.ppc', 'struct Data {} case { int values['+expr+']; };\n')
+                result = self.analyze(source, extra=['--prepare'], expected=2)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
+    def test_integer_expression_rejects_unsupported_syntax_and_names(self):
+        for expr in ['sizeof(int)', '(int)3', 'f()', 'COUNT+1', '1 ? 2 : 3', '(1,3)',
+                     '1.5+2', "'a'+1", '1++', '2**3', '1+', '()', '((2)', '1=2']:
+            with self.subTest(expression=expr):
+                source = self.source('expression-unsupported.ppc', 'int COUNT;\nstruct Data {} case { int values['+expr+']; };\n')
+                self.analyze(source, extra=['--prepare'], expected=2)
+
+    def test_integer_expression_short_circuit_keeps_all_dependencies(self):
+        source = self.source('expression-lazy.ppc', 'enum { BASE=2, COUNT=3 };\n'
+            'struct Data {} case { int values[(BASE || (COUNT/0))+1]; };\n')
+        self.analyze(source, extra=['--prepare'])
+        field = self.report()['generalizations'][0]['observations'][0]['members'][0]
+        self.assertEqual([2], field['array_bounds'])
+        self.assertEqual(['enumerator BASE', 'enumerator COUNT'], field['array_references'])
+        bad = self.source('expression-lazy-bad.ppc', 'struct Data {} case { int values[1 || UNKNOWN]; };\n')
+        self.analyze(bad, extra=['--prepare'], expected=2)
+
+    def test_integer_expression_equal_bounds_still_check_dependencies(self):
+        self.source('expression-views.pph', 'enum { COUNT=SIZE };\ntypedef int Row[COUNT-COUNT+3];\n'
+            'struct Data {} case { Row row; };\n')
+        self.source('left.ppc', '#include "expression-views.pph"\n')
+        self.source('right.ppc', '#include "expression-views.pph"\n')
+        project = self.source('expression-views.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+            dict(file='left.ppc', arguments=['-DSIZE=2']), dict(file='right.ppc', arguments=['-DSIZE=4'])])))
+        self.analyze(extra=['--project', project])
+        group = self.report()['generalizations'][0]
+        self.assertEqual('blocked', group['status'])
+        self.assertIn('differs between views: enumerator COUNT', str(group['reasons']))
+        self.analyze(extra=['--project', project, '--prepare'], expected=2)
+
+    def test_integer_expression_late_borrowed_constant(self):
+        self.source('expression-early.pph', 'struct Data {} case { int value; };\n')
+        main = self.source('early.ppc', '#include "expression-early.pph"\nint main(void){return 0;}\n')
+        extra = self.source('late.ppc', '#include "expression-early.pph"\nenum { COUNT=3 };\n'
+            'struct Data + { int values[COUNT+1]; };\n')
+        run(options.compiler, main, extra, '-o', self.root/'expression-late-original')
+        result = self.analyze(main, extra, extra=['--prepare'], expected=2)
+        self.assertIn('closure definition', result.stderr)
+
+    def test_integer_expression_nesting_limit_is_diagnostic(self):
+        source = self.source('expression-deep.ppc', 'struct Data {} case { int values['+'('*140+'3'+')'*140+']; };\n')
+        result = self.analyze(source, extra=['--prepare'], expected=2)
+        self.assertIn('nesting exceeds', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def test_integer_expression_macro_bound_and_late_name_override(self):
+        source = self.source('expression-macro.ppc', '''enum { COUNT=3 };
+#define WIDTH (COUNT+1)
+typedef int Row[WIDTH];
+struct Data { char label[COUNT+1]; } case { Row row; };
+#define COUNT 9
+int main(void){struct Data.row x; x.row[3]=7; return sizeof(x.row)!=16 || COUNT!=9 || x.row[3]!=7;}
+''')
+        self.analyze(source, extra=['--prepare'])
+        self.assertEqual(['(COUNT) == (3)'], self.report()['preparation']['units'][0]['enum_value_checks'])
+        run(self.compile_prepared())
+
+    def test_integer_expression_native_probe_rejects_wrong_evaluation(self):
+        source = self.source('expression-probe.ppc', 'struct Data {} case { int values[2+1]; };\n')
+        self.analyze(source, extra=['--prepare'])
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        text = self.tool.read_text()
+        old = 'return result.value, sorted(parser.references)'
+        self.assertEqual(1, text.count(old))
+        tool = self.source('incorrect-close-src', text.replace(old, 'return result.value+1, sorted(parser.references)'))
+        result = self.analyze(source, tool=tool, extra=['--prepare'], expected=2)
+        self.assertIn('prepared array bounds did not validate', result.stderr)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
+    def test_prepare_expression_example_and_build_systems(self):
+        files, header = self.prepare_expression_fixture()
+        before = {p: p.read_bytes() for p in [*files, header]}
+        original = self.root/'expression-original'
+        run(options.compiler, *files, '-o', original)
+        self.assertEqual('integer expressions OK\n', run(original).stdout)
+        self.analyze(*files, extra=['--prepare'])
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        self.assertEqual('integer expressions OK\n', run(self.compile_prepared()).stdout)
+        (self.root/'expressions').rename(self.root/'expressions-hidden')
+        self.assertEqual('integer expressions OK\n', run(self.compile_prepared('isolated')).stdout)
+        self.analyze(extra=['--project', options.source_dir/'examples/source-close/expression-arrays/project.json', '--prepare'])
+        build = self.root/'expression-cmake'
+        run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler))
+        run(options.cmake, '--build', build)
+        self.assertEqual('integer expressions OK\n', run(build/'source-close-expression-example').stdout)
+        run('make', '-C', self.output)
+        program = run('make', '-s', '-C', self.output, 'ppc-prepared-print-program').stdout.strip()
+        self.assertEqual('integer expressions OK\n', run((self.output/program).resolve()).stdout)
+
     def test_prepare_enum_array_graph_and_isolation(self):
         files, header = self.prepare_enum_array_fixture()
         before = {path: path.read_bytes() for path in [*files, header]}
@@ -248,11 +403,11 @@ int main(void){return 0;}
             ('enum { COUNT=0 };', 'COUNT'),
             ('enum { COUNT=-1 };', 'COUNT'),
             ('enum { COUNT=3 };', 'UNKNOWN'),
-            ('enum { COUNT=3 };', 'COUNT+1'),
+            ('enum { COUNT=3 };', '(int)COUNT'),
             ('enum { COUNT=3 };', 'sizeof(COUNT)'),
             ('enum { MIN=-2147483648 };', '-MIN'),
             ('enum { ROWS=2, COLUMNS=2147483647 };', 'ROWS][COLUMNS'),
-            ('enum { COUNT=1 << 2 };', 'COUNT'),
+            ('enum { COUNT=sizeof(int) };', 'COUNT'),
             ('int COUNT;', 'COUNT'),
         ]:
             with self.subTest(bound=bound, declaration=declaration):
@@ -391,7 +546,7 @@ struct Data {} case { Node node; };
 
     def test_c_enum_rejects_unsupported_values_and_declarations(self):
         definitions = ['enum Tag { A=1, B='+expr+' };' for expr in [
-            '1 << 2', 'A+1', 'sizeof(int)', '+ -1', 'f()', '-1U', '2147483648U',
+            '(int)2', 'sizeof(int)', 'f()', '-1U', '2147483648U',
             '-2147483649', 'UNKNOWN', "'a'", '1.5', '']]
         definitions += ['enum Tag {};', 'enum Tag { MAX=2147483647, NEXT };',
                         'enum Tag { A=1, A=2 };', 'enum Tag { A=1 } object;']
@@ -651,7 +806,7 @@ typedef struct Data {} case { Payload payload; } Data;
         run(self.compile_prepared())
 
     def test_array_bounds_reject_unsupported_and_incomplete_shapes(self):
-        for bound in ['', '*', '0', '-1', '2+1', 'COUNT', '(COUNT)', 'sizeof(int)', '1.0',
+        for bound in ['', '*', '0', '-1', '(int)3', 'COUNT', '(COUNT)', 'sizeof(int)', '1.0',
                       '09', '2147483648', '2][2147483647', 'const 3', 'static 3']:
             with self.subTest(bound=bound):
                 source = self.source('array-bound.ppc', 'int COUNT;\nstruct Data {} case { int values['+bound+']; };\n')
@@ -771,7 +926,7 @@ int main(void){ struct Point p = {3}; struct Value.pointer v; v.pointer = &p; re
             ('struct Callback { int (*f)(void); };', 'struct Callback', 'unsupported case declarator'),
             ('struct Payload { int x; } __attribute__((packed));', 'struct Payload', 'attributes'),
             ('_Alignas(32) struct Payload { int x; };', 'struct Payload', 'prefix/attributes'),
-            ('enum Tag { first = 1 << 2, second };', 'enum Tag', 'unsupported enum initializer'),
+            ('enum Tag { first = sizeof(int), second };', 'enum Tag', 'unsupported enum initializer'),
             ('void f(void) { typedef int Local; }', 'Local', 'not complete/visible'),
             ('typedef struct Other {} enum { one } Other;', 'Other', 'dependencies on PPC types'),
         ]:
@@ -1040,6 +1195,20 @@ int main(void) {
             with self.subTest(mode=mode):
                 exe = self.compile_prepared('enum-arrays-'+mode, flags, env)
                 self.assertEqual('enum array bounds OK\n', run(exe).stdout)
+                if mode == 'closed':
+                    report = json.loads(Path(str(exe)+'.closed.json').read_text())
+                    self.assertEqual(['total'], report['selected_families'])
+                    self.assertTrue(report['optimization_applied'])
+
+    def test_prepare_integer_expressions_with_llvm_and_static_tables(self):
+        env = self.llvm_environment()
+        files, _ = self.prepare_expression_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        for mode, flags in [('O0', ['--backend=llvm', '-O0']), ('O2', ['--backend=llvm', '-O2']),
+                            ('closed', ['--closed-program', '-O2'])]:
+            with self.subTest(mode=mode):
+                exe = self.compile_prepared('expressions-'+mode, flags, env)
+                self.assertEqual('integer expressions OK\n', run(exe).stdout)
                 if mode == 'closed':
                     report = json.loads(Path(str(exe)+'.closed.json').read_text())
                     self.assertEqual(['total'], report['selected_families'])

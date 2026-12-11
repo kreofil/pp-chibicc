@@ -1,6 +1,12 @@
 #include "test.h"
 
+static int remainder_array[-5%2+4];
+struct RemainderRecord { int values[5%-2+2]; };
+
 int main() {
+  ASSERT(12, sizeof(remainder_array));
+  ASSERT(12, sizeof(struct RemainderRecord));
+  ASSERT(12, ({ int n=5; int a[n%3+1]; sizeof(a); }));
   ASSERT(0, 0);
   ASSERT(42, 42);
   ASSERT(21, 5+20-4);
