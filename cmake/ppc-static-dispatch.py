@@ -50,6 +50,7 @@ puts putchar fputs fputc getchar fgets fgetc fwrite fread fflush fopen fclose
 fseek ftell rewind feof ferror clearerr perror remove rename qsort bsearch
 time clock clock_gettime gettimeofday rand srand read write close open lseek
 getenv setenv unsetenv isatty getpid sleep usleep nanosleep
+tcgetattr tcsetattr select system
 sqrt sqrtf sqrtl sin cos tan exp log pow fabs fabsf fabsl floor ceil fmod
 """.split())
 C_DATA = {"stdin", "stdout", "stderr", "environ"}
@@ -231,7 +232,8 @@ def check_externals(text):
                 raise ValueError("unsupported external declaration")
             name = refs[0]
             if name not in C_FUNCTIONS and not name.startswith('llvm.'):
-                raise ValueError("external function requires a user LLVM module: " + name)
+                raise ValueError("external function is outside the supported closed-program runtime: " + name+
+                                 "; provide a user LLVM module or add runtime support for its library")
             externals.append(name)
         elif re.match('^'+NAME+r' = (?:external|extern_weak) ', line):
             name = globals_in(line)[0]

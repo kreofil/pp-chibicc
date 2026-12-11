@@ -5,9 +5,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pty
 import shutil
 import subprocess
 import sys
+import termios
 import time
 import unittest
 
@@ -167,6 +169,34 @@ int main(void) { Open.a x; return choose<&x>() != 17; }
         report = json.loads(Path(str(exe)+'.closed.json').read_text())
         self.assertFalse(report['optimization_applied'])
         self.assertIn('reallocarray', report['audit']['external_runtime_symbols'])
+
+    def test_posix_terminal_runtime_with_static_tables(self):
+        for level in ('0', '2'):
+            exe = self.out/('posix-terminal-O'+level+'.exe')
+            run(options.compiler, '--closed-program', '--closed-type=-all', '-O'+level,
+                self.root/'test/ppc-posix-runtime/terminal.c', '-o', exe)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(['terminal_check'], report['selected_families'])
+            self.assertTrue({'tcgetattr', 'tcsetattr', 'select', 'system'} <=
+                            set(report['audit']['external_runtime_symbols']))
+            master, slave = pty.openpty()
+            process = None
+            try:
+                original = termios.tcgetattr(slave)
+                process = subprocess.Popen([str(exe)], env=ENV, stdin=slave,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                os.write(master, b'q')
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual(0, process.returncode, stdout+stderr)
+                self.assertEqual('POSIX terminal runtime OK\n', stdout)
+                self.assertEqual('', stderr)
+                self.assertEqual(original, termios.tcgetattr(slave))
+            finally:
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.communicate()
+                os.close(master)
+                os.close(slave)
 
     def test_dynamic_stack_storage(self):
         for name, expected in (('vla-storage', 'VLA storage OK\n'),

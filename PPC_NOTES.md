@@ -1,7 +1,16 @@
-# PPC extension snapshot 39
+# PPC extension snapshot 40
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
+
+The closed-program runtime accepts libc tcgetattr, tcsetattr, select and system.
+No extra linker library is needed for these C/POSIX APIs. A PTY regression at
+O0/O2 checks terminal attributes, select/read input, restoration, system(NULL)
+and static PPC dispatch together. Unknown external symbols still require user
+IR or reviewed runtime support; their diagnostic now distinguishes the two.
+Arbitrary native application libraries/linker options remain outside the closed
+mode. Ordinary linking supports them as before; PPC registrations must remain
+visible in the complete IR input set. Source/object/registration ABI is unchanged.
 
 --closed-type=-all expands to every PPC generalization described by the linked
 program, including source-const and opaque views. The ordinary selector all
