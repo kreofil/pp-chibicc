@@ -437,8 +437,8 @@ def common_integers(left, right):
 
 
 class IntegerExpression:
-    # C precedence, all binary operators left associative. Casts, sizeof,
-    # conditional/comma/assignment expressions and non-integer literals stay out.
+    # Binary operators are left associative; ?: is right associative below ||.
+    # Casts, sizeof, comma/assignment expressions and non-integer literals stay out.
     precedence = {'||': 1, '&&': 2, '|': 3, '^': 4, '&': 5,
                   '==': 6, '!=': 6, '<': 7, '<=': 7, '>': 7, '>=': 7,
                   '<<': 8, '>>': 8, '+': 9, '-': 9, '*': 10, '/': 10, '%': 10}
@@ -449,7 +449,7 @@ class IntegerExpression:
     def peek(self):
         return self.tokens[self.position] if self.position < len(self.tokens) else None
 
-    def expression(self, minimum=1, active=True, depth=0):
+    def expression(self, minimum=0, active=True, depth=0):
         if depth > 128:
             raise AnalysisError('integer expression nesting exceeds 128 levels')
         word = self.peek()
@@ -463,7 +463,7 @@ class IntegerExpression:
             elif active:
                 left = left.result(-left.value if word == '-' else ~left.value if word == '~' else left.value)
         elif word == '(':
-            left = self.expression(1, active, depth+1)
+            left = self.expression(0, active, depth+1)
             if self.peek() != ')':
                 raise AnalysisError('unbalanced or unsupported parenthesized integer expression')
             self.position += 1
@@ -475,12 +475,26 @@ class IntegerExpression:
             left = CInteger(value)
         else:
             left = constant_literal(word)
-        while self.precedence.get(self.peek(), 0) >= minimum:
+        while self.precedence.get(self.peek(), -1) >= minimum:
             op = self.peek()
             self.position += 1
             needed = active and not (op == '&&' and not left.value or op == '||' and left.value)
             right = self.expression(self.precedence[op]+1, needed, depth+1)
             left = self.binary(op, left, right, active)
+        if minimum == 0 and self.peek() == '?':
+            self.position += 1
+            condition = bool(left.value)
+            yes = self.expression(0, active and condition, depth+1)
+            if self.peek() != ':':
+                raise AnalysisError('conditional integer expression needs a colon')
+            self.position += 1
+            no = self.expression(0, active and not condition, depth+1)
+            # Both arms determine the C result type, even if one is unevaluated.
+            # Parsing both also retains all identifier dependencies.
+            yes, no = common_integers(yes, no)
+            left = yes if condition else no
+            if not active:
+                left = left.result(0)
         return left
 
     @staticmethod

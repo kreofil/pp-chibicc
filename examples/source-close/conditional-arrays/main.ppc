@@ -1,0 +1,14 @@
+#include "types.pph"
+int puts(const char *);
+
+int main(void) {
+  Data.numbers value;
+  value.label[0] = 1;
+  int next = 1;
+  for (int row=0; row<ROWS; row++)
+    for (int column=0; column<COLUMNS; column++)
+      value.numbers[row][column] = next++;
+  if (total<&value>() != 22 || from_extra() != 60 || get_spec_size(Data) != 5) return 1;
+  puts("conditional expressions OK");
+  return 0;
+}

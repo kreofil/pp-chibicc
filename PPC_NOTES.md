@@ -19,7 +19,7 @@ validate the transformation before publication. Unresolved/opaque views, complex
 types, custom line directives, inline assembly and file/time-sensitive macros
 remain rejected. The existing --closed-program pass can build static handler
 tables from prepared sources; the separate static-state branch is not reused.
-89 integration tests cover analysis, preparation, separate native/LLVM linking,
+98 integration tests cover analysis, preparation, separate native/LLVM linking,
 build systems and input preservation. PPC registration ABI is unchanged.
 
 Source closure now supports ordinary C records and one-name typedef chains in
@@ -110,7 +110,7 @@ division/remainder rules avoid Python arithmetic differences. Signed overflow,
 division by zero and invalid shifts are rejected; nesting is limited to 128.
 Every referenced enumerator remains a graph dependency, including unevaluated
 logical operands and expressions whose final value cancels the dependency.
-Casts, sizeof, conditional/comma expressions, calls and non-integer literals
+Casts, sizeof, comma expressions, calls and non-integer literals
 stay blocked. Existing native sizeof/enum probes independently verify results
 before publication, including a regression that injects a wrong computed bound.
 The expression-arrays example exercises separate native/LLVM O0/O2/closed builds
@@ -118,6 +118,20 @@ and generated CMake/Make projects without changing input files or the PPC ABI.
 The compiler's is_const_expr now includes ND_MOD, already handled by constant
 evaluation, so remainder-based global/record array bounds stay fixed arrays.
 test/arith.c covers negative operands and a genuinely variable remainder bound.
+
+Source closure accepts right-associative integer conditional expressions (?:)
+in enum initializers and fixed array bounds. Only the selected arm is evaluated,
+while both arms determine the usual C result type and contribute enumerator
+dependencies. Unknown/unsupported/late names and cross-unit mismatches in unused
+arms remain blocked. GNU omitted-middle conditionals remain unsupported. Tests
+cover nesting/precedence, 32/64-bit signed/unsigned conversions, unevaluated
+arithmetic errors, selected errors, macro contexts, nesting diagnostics, graph
+dependencies and previous-output protection. The conditional-arrays multi-file
+example runs natively, through LLVM O0/O2/closed mode and generated CMake/Make.
+Compiler is_const_expr now respects logical short-circuiting, so nested
+conditional tests in unevaluated &&/|| operands are never evaluated while
+recognizing a fixed array bound. test/vla.c covers global/record constant
+arrays and a still-variable conditional bound. The PPC ABI is unchanged.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies

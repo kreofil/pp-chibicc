@@ -1,0 +1,18 @@
+{
+  "schema": "ppchibicc.source-project.v1",
+  "compiler": "ppchibicc",
+  "target": "source-close-conditional-example",
+  "output": "../../../build/source-close-conditional-example",
+  "units": [
+    {
+      "directory": ".",
+      "file": "main.ppc",
+      "arguments": []
+    },
+    {
+      "directory": ".",
+      "file": "extra.ppc",
+      "arguments": []
+    }
+  ]
+}

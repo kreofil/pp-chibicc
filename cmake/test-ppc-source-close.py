@@ -136,6 +136,139 @@ int from_extra(void) {
                  for name in ('main.ppc', 'extra.ppc', 'types.pph')}
         return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
 
+    def prepare_conditional_fixture(self):
+        example = options.source_dir/'examples/source-close/conditional-arrays'
+        paths = {name: self.source('conditionals/'+name, (example/name).read_text())
+                 for name in ('main.ppc', 'extra.ppc', 'types.pph')}
+        return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
+
+    def test_conditional_integer_precedence_types_and_unevaluated_arms(self):
+        cases = [
+            ('COUNT>1 ? COUNT : 1', 3), ('0 ? 2 : 4', 4),
+            ('1 ? 2 : 0 ? 3 : 4', 2), ('0 ? 2 : 0 ? 3 : 4', 4),
+            ('1 ? 0 ? 3 : 4 : 5', 4), ('1 || 0 ? 2 : 3', 2),
+            ('0 && 1 ? 3 : 4', 4), ('1 ? 2 : 3+4', 2), ('(1 ? 2 : 3)+4', 6),
+            ('(1 ? -1 : 0U)>>30', 3), ('(1 ? -1L : 0U)+4', 3),
+            ('(1 ? -1L : 0ULL)>>62', 3), ('(1 ? 1 : (1UL<<40))<<33>>33', 1),
+            ('(1 ? -1 : 0U)<1', 0), ('0 ? -1 : 3U', 3),
+            ('0 ? 1/0 : 3', 3), ('1 ? 3 : 1/0', 3),
+            ('1 ? 3 : (2147483647+1)', 3), ('0 ? (1<<-1) : 3', 3),
+            ('1 ? 3 : (1/0 ? 2 : 4)', 3),
+            ('1 || (1/0 ? 2 : 3)', 1), ('(0 && (1/0 ? 2 : 3))+1', 1),
+        ]
+        fields = ''.join(' int f'+str(i)+'[('+expr+')+1];\n' for i, (expr, _) in enumerate(cases))
+        source = self.source('conditional-values.ppc', 'enum { COUNT=3 };\nstruct Data {} case {\n'+fields+'};\n')
+        self.analyze(source, extra=['--prepare'])
+        fields = self.report()['generalizations'][0]['observations'][0]['members']
+        self.assertEqual([[value+1] for _, value in cases], [f['array_bounds'] for f in fields])
+
+    def test_conditional_enum_and_array_dependency_graph(self):
+        source = self.source('conditional-enum.ppc', '''enum { SELECT=1, A=3, B=4,
+ COUNT=SELECT ? A : B, WIDTH=0 ? 1/0 : COUNT+1 };
+typedef int Row[SELECT ? WIDTH : B];
+struct Data { char label[SELECT ? A : B]; } case { Row row; };
+int main(void){struct Data.row x; x.row[3]=7; return sizeof(x.row)!=16 || sizeof(x.label)!=3 || x.row[3]!=7;}
+''')
+        self.analyze(source, extra=['--prepare'])
+        nodes = {n['name']: n for n in self.report()['generalizations'][0]['type_dependencies']['nodes']}
+        self.assertEqual(['enumerator A', 'enumerator B', 'enumerator SELECT'], nodes['enumerator COUNT']['requires'])
+        self.assertEqual(['enumerator COUNT'], nodes['enumerator WIDTH']['requires'])
+        self.assertEqual(3, nodes['enumerator COUNT']['value'])
+        self.assertEqual(4, nodes['enumerator WIDTH']['value'])
+        self.assertEqual(['enumerator B', 'enumerator SELECT', 'enumerator WIDTH'], nodes['typedef Row']['requires'])
+        run(self.compile_prepared())
+
+    def test_conditional_bad_selected_arms_and_types_preserve_output(self):
+        source = self.source('conditional-good.ppc', 'struct Data {} case { int values[1 ? 3 : 4]; };\n')
+        self.analyze(source, extra=['--prepare'])
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        for expr, reason in [
+            ('1 ? 1/0 : 3', 'division by zero'), ('0 ? 3 : 4%0', 'division by zero'),
+            ('1 ? 2147483647+1 : 3', 'signed integer overflow'),
+            ('0 ? 3 : 1<<32', 'shift count'), ('(1/0) ? 3 : 4', 'division by zero'),
+            ('1 ? -1 : 0U', 'positive int range'),
+            ('1 ? 3 : UNKNOWN', 'earlier supported enumerator'),
+            ('1 ? 3 : sizeof(int)', 'earlier supported enumerator'),
+        ]:
+            with self.subTest(expression=expr):
+                bad = self.source('conditional-bad.ppc', 'struct Data {} case { int values['+expr+']; };\n')
+                result = self.analyze(bad, extra=['--prepare'], expected=2)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
+    def test_conditional_unused_arm_mismatch_is_still_a_dependency(self):
+        for declaration in [
+            'struct Data {} case { int values[1 ? 3 : UNUSED]; };',
+            'enum { COUNT=1 ? 3 : UNUSED }; typedef int Row[COUNT]; struct Data {} case { Row row; };',
+        ]:
+            with self.subTest(declaration=declaration):
+                self.source('conditional-views.pph', 'enum { UNUSED=SIZE };\n'+declaration+'\n')
+                self.source('left.ppc', '#include "conditional-views.pph"\n')
+                self.source('right.ppc', '#include "conditional-views.pph"\n')
+                project = self.source('conditional-views.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+                    dict(file='left.ppc', arguments=['-DSIZE=2']), dict(file='right.ppc', arguments=['-DSIZE=4'])])))
+                self.analyze(extra=['--project', project])
+                group = self.report()['generalizations'][0]
+                self.assertEqual('blocked', group['status'])
+                self.assertIn('differs between views: enumerator UNUSED', str(group['reasons']))
+                self.analyze(extra=['--project', project, '--prepare'], expected=2)
+
+    def test_conditional_late_constant_in_unused_arm(self):
+        self.source('conditional-early.pph', 'struct Data {} case { int value; };\n')
+        main = self.source('early.ppc', '#include "conditional-early.pph"\nint main(void){return 0;}\n')
+        extra = self.source('late.ppc', '#include "conditional-early.pph"\nenum { UNUSED=3 };\n'
+            'struct Data + { int values[1 ? 3 : UNUSED]; };\n')
+        run(options.compiler, main, extra, '-o', self.root/'conditional-late-original')
+        result = self.analyze(main, extra, extra=['--prepare'], expected=2)
+        self.assertIn('closure definition', result.stderr)
+        self.assertIn('enumerator UNUSED', result.stderr)
+
+    def test_conditional_macro_context(self):
+        source = self.source('conditional-macro.ppc', '''enum { SELECT=1, A=3, B=4 };
+#define WIDTH (SELECT ? A : B)
+typedef int Row[WIDTH];
+struct Data {} case { Row row; };
+#define B 9
+int main(void){struct Data.row x; x.row[2]=7; return sizeof(x.row)!=12 || B!=9 || x.row[2]!=7;}
+''')
+        self.analyze(source, extra=['--prepare'])
+        nodes = {n['name']: n for n in self.report()['generalizations'][0]['type_dependencies']['nodes']}
+        self.assertEqual(['enumerator A', 'enumerator B', 'enumerator SELECT'], nodes['typedef Row']['requires'])
+        run(self.compile_prepared())
+
+    def test_conditional_rejects_malformed_expressions_and_deep_nesting(self):
+        for expr in ['1 ? : 3', '1 ? 2', '1 ? 2 :', '1 : 3', '? 2 : 3',
+                     '1 ? 2 : 3 : 4', '1 ? (2,3) : 4', '1 ? 2 ? 3 : 4', '1 ? f() : 3']:
+            with self.subTest(expression=expr):
+                source = self.source('conditional-malformed.ppc', 'struct Data {} case { int values['+expr+']; };\n')
+                result = self.analyze(source, extra=['--prepare'], expected=2)
+                self.assertNotIn('Traceback', result.stderr)
+        source = self.source('conditional-deep.ppc', 'struct Data {} case { int values['+'0 ? 2 : '*140+'3]; };\n')
+        result = self.analyze(source, extra=['--prepare'], expected=2)
+        self.assertIn('nesting exceeds', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def test_prepare_conditional_example_and_build_systems(self):
+        files, header = self.prepare_conditional_fixture()
+        before = {p: p.read_bytes() for p in [*files, header]}
+        original = self.root/'conditional-original'
+        run(options.compiler, *files, '-o', original)
+        self.assertEqual('conditional expressions OK\n', run(original).stdout)
+        self.analyze(*files, extra=['--prepare'])
+        self.assertEqual('conditional expressions OK\n', run(self.compile_prepared()).stdout)
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        (self.root/'conditionals').rename(self.root/'conditionals-hidden')
+        self.assertEqual('conditional expressions OK\n', run(self.compile_prepared('conditional-isolated')).stdout)
+        self.analyze(extra=['--project', options.source_dir/'examples/source-close/conditional-arrays/project.json', '--prepare'])
+        build = self.root/'conditional-cmake'
+        run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler))
+        run(options.cmake, '--build', build)
+        self.assertEqual('conditional expressions OK\n', run(build/'source-close-conditional-example').stdout)
+        run('make', '-C', self.output)
+        program = run('make', '-s', '-C', self.output, 'ppc-prepared-print-program').stdout.strip()
+        self.assertEqual('conditional expressions OK\n', run((self.output/program).resolve()).stdout)
+
     def test_integer_expression_c_arithmetic_and_precedence(self):
         cases = [
             ('COUNT+1', 4), ('2+3*4', 14), ('(2+3)*4', 20),
@@ -196,7 +329,7 @@ int main(void){struct Data.row x; x.row[6]=7; return sizeof(x.row)!=28 || x.row[
                 self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
 
     def test_integer_expression_rejects_unsupported_syntax_and_names(self):
-        for expr in ['sizeof(int)', '(int)3', 'f()', 'COUNT+1', '1 ? 2 : 3', '(1,3)',
+        for expr in ['sizeof(int)', '(int)3', 'f()', 'COUNT+1', '1 ? : 3', '(1,3)',
                      '1.5+2', "'a'+1", '1++', '2**3', '1+', '()', '((2)', '1=2']:
             with self.subTest(expression=expr):
                 source = self.source('expression-unsupported.ppc', 'int COUNT;\nstruct Data {} case { int values['+expr+']; };\n')
@@ -1209,6 +1342,20 @@ int main(void) {
             with self.subTest(mode=mode):
                 exe = self.compile_prepared('expressions-'+mode, flags, env)
                 self.assertEqual('integer expressions OK\n', run(exe).stdout)
+                if mode == 'closed':
+                    report = json.loads(Path(str(exe)+'.closed.json').read_text())
+                    self.assertEqual(['total'], report['selected_families'])
+                    self.assertTrue(report['optimization_applied'])
+
+    def test_prepare_conditional_expressions_with_llvm_and_static_tables(self):
+        env = self.llvm_environment()
+        files, _ = self.prepare_conditional_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        for mode, flags in [('O0', ['--backend=llvm', '-O0']), ('O2', ['--backend=llvm', '-O2']),
+                            ('closed', ['--closed-program', '-O2'])]:
+            with self.subTest(mode=mode):
+                exe = self.compile_prepared('conditionals-'+mode, flags, env)
+                self.assertEqual('conditional expressions OK\n', run(exe).stdout)
                 if mode == 'closed':
                     report = json.loads(Path(str(exe)+'.closed.json').read_text())
                     self.assertEqual(['total'], report['selected_families'])
