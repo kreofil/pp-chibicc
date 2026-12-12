@@ -35,6 +35,11 @@ Relative directories and short header names are retained. Const unions omit
 sizeof so the compiler chooses their compact size/alignment.
 The [small example](examples/ppc-const) supplies a CMake build combining copied
 PPC units with an unmodified C source/header from the original project.
+The separate [ppc-const-cmake](docs/ppc-const-cmake-ru.md) command prepares a
+one-time edition of an existing relative-path CMake project. It reuses the
+original build descriptions, links unselected C sources/headers (or copies
+them with `--copy-rest`) and can enable closed-program mode for named targets.
+It adds no automatic source transformation or rebuild watcher.
 The previous full implementation is preserved as [ppc-const-old](docs/ppc-const-old-ru.md)
 with its optional test-ppc-const-old target.
 

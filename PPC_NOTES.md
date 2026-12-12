@@ -3,6 +3,21 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
+tools/ppc-const-cmake now prepares a separate relative-path CMake project once.
+It delegates explicit file/list/glob transformations to the unchanged compact
+ppc-const command, copies CMake files/data, and links unselected C sources and
+headers to the stable original (or copies all with --copy-rest). --root retains
+parent-relative sibling paths; the default root is --project. Existing CMake
+build caches, VCS and the destination/staging tree are omitted. --exclude can
+omit other unselected paths; directory symlinks require an explicit exclusion.
+Optional repeated --target names append existing closed-program configuration
+to the copied root CMakeLists, supporting executables and object libraries.
+The original CMake/source files remain untouched. No automatic transformation
+rerun, CMake parser, build-system import or additional metadata files are added.
+The separate six-case test-ppc-const-cmake suite covers native/closed CMake/CTest,
+relative layouts, links/copies, source preservation after builds, nested output,
+installation/relocation and protected failures. It joins test-all and LLVM CI.
+
 The independent POSIX terminal/plain-C interface support is also available in
 this branch, without the experimental static-state/open-registry pipeline.
 Known runtime APIs now include tcgetattr, tcsetattr, select and system. Other
