@@ -106,6 +106,27 @@ class ProjectTests(unittest.TestCase):
         self.example.rename(self.root/'old project moved away')
         self.build()
 
+    def test_opaque_consumer_sources_stay_unchanged(self):
+        if not llvm_available():
+            self.skipTest('matching LLVM 19+ tools are optional')
+        opaque = self.project/'src/opaque.ppc'
+        opaque.write_text('struct Figure;\nint value<struct Figure*f>(void)=0;\n'
+                          'int opaque_value(struct Figure*f){return value<f>();}\n')
+        main = self.project/'src/main.ppc'
+        main.write_text(main.read_text().replace('int main(void)',
+            'int opaque_value(struct Figure*);\nint main(void)').replace(
+                'value<&figures[0]>()', 'opaque_value(&figures[0])'))
+        with (self.project/'CMakeLists.txt').open('a') as stream:
+            stream.write('target_sources(ppc-const-example PRIVATE src/opaque.ppc)\n'
+                         'set_source_files_properties(src/opaque.ppc PROPERTIES LANGUAGE C)\n')
+        before = opaque.read_bytes()
+        self.prepare('--target', 'ppc-const-example')
+        self.assertEqual(before, (self.output/'src/opaque.ppc').read_bytes())
+        build = self.build()
+        report = json.loads((build/'ppc-const-example.closed.json').read_text())
+        self.assertEqual(['value'], report['selected_families'])
+        self.assertTrue(report['audit']['opaque_resolutions'])
+
     def test_parent_paths_common_root_and_nested_output(self):
         app = self.project/'app'
         app.mkdir()

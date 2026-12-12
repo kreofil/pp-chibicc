@@ -3,6 +3,25 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
+Closed-program table freezing now resolves incomplete pointer views after
+llvm-link, without requiring a container or caller to include the full type.
+Supplementary ppchibicc.registry.v2 metadata distinguishes incomplete, complete
+closed and complete open axes and records ABI/table/count bindings. The v2
+standalone dispatch report remains conservative. An incomplete view is resolved
+only against matching full closed family descriptions; real open axes and
+legacy IR lacking bindings retain the runtime path. Resolved registrations and
+defaults join the same completeness/ambiguity checks before table freezing.
+Opaque allocation/fill/release/stub functions are audited, with only reads of
+corroborated count bindings allowed. Type service initialization is retained;
+this is independent of the experimental static-state/open-registry pipeline.
+audit.opaque_resolutions records the participating source/type views. Rebuild
+all program IR objects to provide new metadata. C ABI and native behavior are
+unchanged. Regressions cover pointer-only consumers, 2D multimethods, module
+order, opaque defaults, true-open/legacy exclusions, forged bindings/counter
+writes and CMake source preparation without inserted includes. The supplied
+01-start with its revised CMakeLists now freezes FigureIn and FigureOut while
+container.h and container-out.c remain unchanged.
+
 tools/ppc-const-cmake now prepares a separate relative-path CMake project once.
 It delegates explicit file/list/glob transformations to the unchanged compact
 ppc-const command, copies CMake files/data, and links unselected C sources and
@@ -14,7 +33,7 @@ Optional repeated --target names append existing closed-program configuration
 to the copied root CMakeLists, supporting executables and object libraries.
 The original CMake/source files remain untouched. No automatic transformation
 rerun, CMake parser, build-system import or additional metadata files are added.
-The separate six-case test-ppc-const-cmake suite covers native/closed CMake/CTest,
+The separate seven-case test-ppc-const-cmake suite covers native/closed CMake/CTest,
 relative layouts, links/copies, source preservation after builds, nested output,
 installation/relocation and protected failures. It joins test-all and LLVM CI.
 

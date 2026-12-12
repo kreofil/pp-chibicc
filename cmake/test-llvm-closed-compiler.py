@@ -188,6 +188,23 @@ int main(void) { Open.a x; return choose<&x>() != 17; }
             for name in ('scanf', 'fscanf', 'sscanf', 'vscanf', 'vfscanf', 'vsscanf'):
                 self.assertTrue(any(prefix+name in symbols for prefix in ('', '__isoc99_', '__isoc23_')), name)
 
+    def test_opaque_consumer_without_complete_types(self):
+        text = (self.example/'main.c').read_text().replace('#include "api.h"',
+            '#include "api.h"\nint registry_from_opaque(RegistryLeft*,RegistryRight*,int);')
+        text = text.replace('registry_combine<a, b>(7) != expected',
+            'registry_combine<a, b>(7) != expected || registry_from_opaque(a,b,7) != expected')
+        main = self.source('opaque-main', text)
+        opaque = self.root/'test/llvm/support/closed-opaque-call.c'
+        inputs = [main, *self.sources[1:], opaque]
+        for level in ('0', '2'):
+            exe = self.out/('opaque-O'+level+'.exe')
+            run(options.compiler, '--closed-program', '-O'+level, '-I'+str(self.example),
+                *inputs, '--closed-family=registry_combine', '-o', exe)
+            self.assertEqual('closed registry OK\n', run(exe).stdout)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(['registry_combine'], report['selected_families'])
+            self.assertEqual(['RegistryLeft', 'RegistryRight'], report['audit']['opaque_resolutions'][0]['types'])
+
     def test_explicit_c_runtime_and_cmake(self):
         source = self.root/'test/llvm/support/closed-c-runtime.c'
         interface = ['--closed-c-function=getppid', '--closed-c-data=optind']
