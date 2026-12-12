@@ -45,6 +45,11 @@ time clock clock_gettime gettimeofday rand srand read write close open lseek
 getenv setenv unsetenv isatty getpid sleep usleep nanosleep
 sqrt sqrtf sqrtl sin cos tan exp log pow fabs fabsf fabsl floor ceil fmod
 """.split())
+# glibc redirects ISO scanf declarations to these ABI names in <stdio.h>.
+# Preserve the actual symbol: its format semantics depend on the C language mode.
+C_FUNCTIONS.update(prefix + name
+                   for prefix in ('', '__isoc99_', '__isoc23_')
+                   for name in ('scanf', 'fscanf', 'sscanf', 'vscanf', 'vfscanf', 'vsscanf'))
 C_DATA = {"stdin", "stdout", "stderr", "environ"}
 TARGET = 'x86_64-pc-linux-gnu'
 LAYOUT = 'e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128'

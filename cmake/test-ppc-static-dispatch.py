@@ -157,6 +157,15 @@ class StaticDispatchTests(unittest.TestCase):
         foreign.write_bytes(b'not an LLVM translation unit')
         self.freeze(self.base+[foreign], 'native-blocked', expected=2)
 
+    def test_scanf_abi_names_and_unknown_external_symbols(self):
+        names = ('scanf', 'fscanf', 'sscanf', 'vscanf', 'vfscanf', 'vsscanf')
+        for prefix in ('', '__isoc99_', '__isoc23_'):
+            declarations = '\n'.join('declare i32 @'+prefix+name+'(ptr, ...)' for name in names)
+            self.assertEqual(sorted(prefix+name for name in names), self.reader.check_externals(declarations))
+        for name in ('unknown_application', '__isoc99_application', '__isoc23_application'):
+            with self.assertRaisesRegex(ValueError, 'external function requires a user LLVM module: '+name):
+                self.reader.check_externals('declare i32 @'+name+'(ptr)')
+
     def test_table_writes_and_address_escapes(self):
         prefix = 'extern void **__ppc_registry_combine_table;\n'
         bodies = ['void touch(void){__ppc_registry_combine_table=0;}',

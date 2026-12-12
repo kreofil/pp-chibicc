@@ -12,9 +12,9 @@ import time
 import unittest
 
 
-def run(*args, env=None, failure=False):
+def run(*args, env=None, failure=False, input=None):
     result = subprocess.run([str(a) for a in args], env=env or ENV, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+                            input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     if bool(result.returncode) != failure:
         raise AssertionError(f'{args}: exit {result.returncode}\n{result.stdout}{result.stderr}')
     return result
@@ -167,6 +167,24 @@ int main(void) { Open.a x; return choose<&x>() != 17; }
         report = json.loads(Path(str(exe)+'.closed.json').read_text())
         self.assertFalse(report['optimization_applied'])
         self.assertIn('reallocarray', report['audit']['external_runtime_symbols'])
+
+    def test_scanf_runtime_with_closed_dispatch(self):
+        source = self.root/'test/llvm/support/closed-scanf.c'
+        data = self.out/'scanf-input.txt'
+        data.write_text('3 4\n')
+        native = self.out/'scanf-native.exe'
+        run(options.compiler, source, '-o', native)
+        expected = run(native, data, input='1 2\n').stdout
+        self.assertEqual('scanf family OK\n', expected)
+        for level in ('0', '2'):
+            exe = self.out/('scanf-O'+level+'.exe')
+            run(options.compiler, '--closed-program', '-O'+level, source, '-o', exe)
+            self.assertEqual(expected, run(exe, data, input='1 2\n').stdout)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(['scanned_value'], report['selected_families'])
+            symbols = report['audit']['external_runtime_symbols']
+            for name in ('scanf', 'fscanf', 'sscanf', 'vscanf', 'vfscanf', 'vsscanf'):
+                self.assertTrue(any(prefix+name in symbols for prefix in ('', '__isoc99_', '__isoc23_')), name)
 
     def test_dynamic_stack_storage(self):
         for name, expected in (('vla-storage', 'VLA storage OK\n'),

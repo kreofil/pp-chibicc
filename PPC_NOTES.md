@@ -3,6 +3,17 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
+Closed-program external-runtime auditing now accepts the narrow scanf family:
+scanf/fscanf/sscanf and vscanf/vfscanf/vsscanf, including glibc __isoc99_ and
+__isoc23_ ABI spellings selected by system headers. Names remain unchanged in
+IR, so the system C library retains the selected format semantics. Unknown
+application symbols, including lookalike __isoc99_/__isoc23_ names, still require
+a supplied LLVM module. Dispatch-table access/escape checks are unchanged.
+Regression coverage reads stdin, a file and strings through all six functions
+and va_list wrappers, checks EOF, compares native and closed O0/O2 execution,
+and verifies that closed PPC dispatch remains eligible. The reported adapter
+also produces identical output with three static families at O0/O2.
+
 The compact tools/ppc-const transformer reads only explicitly listed files:
 command-line paths or a UTF-8 list with one path per line. Both also accept glob
 patterns (*, ?, character sets and recursive **), relative to the current
