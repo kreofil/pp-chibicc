@@ -3,7 +3,7 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
-The independent tools/ppc-close-src analyzer accepts explicit .c/.ppc units or
+The independent tools/ppc-const analyzer accepts explicit .c/.ppc units or
 a ppchibicc.source-project.v1 JSON description with per-unit working directories
 and compiler arguments. It uses existing -E/-M preprocessing, keeps translation
 units separate, indexes enum/case/nullptr/union definitions and extensions, and reports source
@@ -19,7 +19,7 @@ validate the transformation before publication. Unresolved/opaque views, complex
 types, custom line directives, inline assembly and file/time-sensitive macros
 remain rejected. The existing --closed-program pass can build static handler
 tables from prepared sources; the separate static-state branch is not reused.
-115 integration tests cover analysis, preparation, separate native/LLVM linking,
+116 integration tests cover analysis, preparation, separate native/LLVM linking,
 build systems and input preservation. PPC registration ABI is unchanged.
 
 Source closure now supports ordinary C records and one-name typedef chains in
@@ -163,20 +163,26 @@ mixed forms/common fields/empty types, constant indices, unavailable extension
 types, CMake/Make, native/LLVM O0/O2 and the existing closed-handler pass. The
 constant-expression evaluator, compiler source and PPC ABI are unchanged.
 
-Source preparation closes struct union with explicit sizeof storage by merging
-specializations and retaining the original storage-token sequence before the
-combined body. sizeof(Type), sizeof(size) and sizeof(size, alignment), including
-nested sizeof/_Alignof and earlier enum expressions, are handled by the compiler
-in their existing context; no storage arithmetic or type-size evaluator is added
-to the utility. Observation storage tokens are reported and must match across
-definition views. Explicit reserved size/alignment remain in the const result.
-Open unsized unions stay blocked; already const unions are copied unchanged,
-including unsized ones in the supported declaration subset. The union-storage
-two-unit example and four integration scenarios exercise preserved layout,
-arrays/assignments/dispatch, alias extensions, source isolation/comments/maps,
-native/LLVM O0/O2/closed mode, CMake/Make, storage forms, already closed unions,
-conflicting storage spellings and output protection. Constant-expression
-evaluator code, compiler source and PPC ABI remain unchanged.
+The utility is named ppc-const, installed as bin/ppc-const, with matching
+CMake/CTest/CI integration. test-ppc-source-close remains a compatibility target.
+JSON project/report schemas are unchanged; intact legacy .ppc-close-src.json
+output manifests are accepted and atomically migrated to .ppc-const.json.
+Edited/unknown output protection and the relocated installation regression remain.
+
+Source preparation closes unions by merging alternatives and emitting union
+{ ... } const without sizeof. Already const unions with explicit storage are
+normalized through the same move-and-copy pipeline; already unsized const unions
+are kept. The compiler infers size/alignment from the complete alternative set,
+so reserved storage and over-alignment may shrink. All affected modules must be
+rebuilt; prepared value layouts can differ from the original data ABI. Storage
+tokens remain in observations for provenance, but are absent from generated
+headers and need not agree between source views. preparation.normalized_unions
+reports the rewritten union types. Open unsized closure remains deferred.
+The union-storage example shrinks from size=48/align=16 to size=24/align=8 on
+x86-64 LP64 while preserving payloads, assignments and handler selection.
+Native/LLVM O0/O2/closed/CMake/Make tests cover the compact layout, existing const
+sized/unsized types, differing input storage forms, maps/isolation and output
+protection. The constant-expression evaluator and compiler source are unchanged.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies

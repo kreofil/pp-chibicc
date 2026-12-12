@@ -23,10 +23,10 @@ def run(*command, cwd=None, expected=0, env=None):
 
 class SourceCloseTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix='ppc-source-close-')
+        self.temporary = tempfile.TemporaryDirectory(prefix='ppc-const-')
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.tool = options.source_dir/'tools/ppc-close-src'
+        self.tool = options.source_dir/'tools/ppc-const'
         self.output = self.root/'prepared'
 
     def source(self, name, text):
@@ -165,7 +165,7 @@ int from_extra(void) {
         before = {p: p.read_bytes() for p in [*files, header]}
         original = self.root/'union-original'
         run(options.compiler, *files, '-o', original)
-        self.assertEqual('union storage source closure OK\n', run(original).stdout)
+        self.assertEqual('union const source closure OK: size=48 align=16\n', run(original).stdout)
         self.analyze(*files, extra=['--prepare'])
         report = self.report()
         group = report['generalizations'][0]
@@ -175,29 +175,31 @@ int from_extra(void) {
         definition = next(o for o in group['observations'] if not o['extension'])
         self.assertEqual(['sizeof', '(', '4', '*', 'sizeof', '(', 'long', ')', ',', '16', ')'], definition['storage'])
         generated = self.output/report['preparation']['type_headers']['Figure']
-        self.assertIn('union sizeof ( 4 * sizeof ( long ) , 16 ) {', generated.read_text())
+        self.assertIn(' union {', generated.read_text())
+        self.assertNotIn('sizeof', generated.read_text())
+        self.assertEqual(['Figure'], report['preparation']['normalized_unions'])
         self.assertIn('} const;', generated.read_text())
         self.assertIn('Triangle trian;', generated.read_text())
         self.assertEqual({'definition', 'extension'}, {m['kind'] for m in self.mapping()['preparation']['moves']})
         for item in report['preparation']['files']:
             if item['original'] == str(files[1]):
                 self.assertIn('//| FigureAlias +', (self.output/item['prepared_file']).read_text())
-        self.assertEqual('union storage source closure OK\n', run(self.compile_prepared()).stdout)
+        self.assertEqual('union const source closure OK: size=24 align=8\n', run(self.compile_prepared()).stdout)
         for path, data in before.items():
             self.assertEqual(data, path.read_bytes())
         other = self.root/'union-reanalysis'
         run(sys.executable, self.tool, '--project', self.output/'prepared-project.json', '--out', other)
         self.assertEqual(1, json.loads((other/'report.json').read_text())['summary']['already-closed'])
         (self.root/'union-storage').rename(self.root/'union-storage-hidden')
-        self.assertEqual('union storage source closure OK\n', run(self.compile_prepared('union-isolated')).stdout)
+        self.assertEqual('union const source closure OK: size=24 align=8\n', run(self.compile_prepared('union-isolated')).stdout)
         self.analyze(extra=['--project', options.source_dir/'examples/source-close/union-storage/project.json', '--prepare'])
         build = self.root/'union-cmake'
         run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler))
         run(options.cmake, '--build', build)
-        self.assertEqual('union storage source closure OK\n', run(build/'source-close-union-storage-example').stdout)
+        self.assertEqual('union const source closure OK: size=24 align=8\n', run(build/'source-close-union-storage-example').stdout)
         run('make', '-C', self.output)
         program = run('make', '-s', '-C', self.output, 'ppc-prepared-print-program').stdout.strip()
-        self.assertEqual('union storage source closure OK\n', run((self.output/program).resolve()).stdout)
+        self.assertEqual('union const source closure OK: size=24 align=8\n', run((self.output/program).resolve()).stdout)
 
     def test_sized_union_storage_forms_and_existing_closed_unions(self):
         for storage in ['sizeof(Storage)', 'sizeof(32)', 'sizeof(32, 8)',
@@ -216,22 +218,23 @@ int main(void) {
  values[1]=real;
  if (values[0].info.marker!=7 || values[1].info.marker!=3 ||
      sizeof(Value)!=sizeof(Value.items) || get_spec_size(Value)!=5) return 1;
- printf("%lu %lu\\n", sizeof(Value), _Alignof(Value)); return 0;
+ printf("%lu %lu %lu %lu\\n", sizeof(Value), _Alignof(Value), sizeof(struct Presized), _Alignof(struct Presized)); return 0;
 }
 ''')
                 original = self.root/'union-storage-original'
                 run(options.compiler, source, '-o', original)
-                expected = run(original).stdout
+                self.assertIn(run(original).stdout, ['40 8 40 8\n', '48 16 40 8\n'])
                 self.analyze(source, extra=['--prepare'])
                 self.assertEqual({'candidate': 1, 'already-closed': 2, 'blocked': 0}, self.report()['summary'])
                 group = next(g for g in self.report()['generalizations'] if g['name'] == 'Value')
                 self.assertIn('typedef Meta', group['type_dependencies']['roots'])
-                self.assertEqual(['Value'], self.report()['preparation']['closed_types'])
+                self.assertEqual(['Value', 'Presized'], self.report()['preparation']['closed_types'])
+                self.assertEqual(['Value', 'Presized'], self.report()['preparation']['normalized_unions'])
                 copied = self.output/self.report()['preparation']['units'][0]['file']
                 self.assertIn('struct Unchanged {} union { char byte; long wide; } const;', copied.read_text())
-                self.assertEqual(expected, run(self.compile_prepared()).stdout)
+                self.assertEqual('32 8 4 4\n', run(self.compile_prepared()).stdout)
 
-    def test_union_storage_conflicts_and_unsized_closure_preserve_output(self):
+    def test_union_storage_variants_and_unsized_closure_preserve_output(self):
         good = self.source('union-good.ppc', 'struct Good {} union sizeof(32,8) { long item; };\n')
         self.analyze(good, extra=['--prepare'])
         before = {p.name: p.read_bytes() for p in self.output.iterdir()}
@@ -250,9 +253,30 @@ struct Variant {} union sizeof(32,8) { long item; };
         self.source('right.ppc', '#include "union-views.pph"\n')
         project = self.source('union-views.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
             dict(file='left.ppc', arguments=['-DTYPE_STORAGE=1']), dict(file='right.ppc', arguments=['-DTYPE_STORAGE=0'])])))
-        result = self.analyze(extra=['--project', project, '--prepare'], expected=2)
-        self.assertIn('union storage spellings differ', result.stderr)
+        self.analyze(extra=['--project', project, '--prepare'])
+        group = self.report()['generalizations'][0]
+        generated = self.output/self.report()['preparation']['type_headers']['Variant']
+        self.assertNotIn('sizeof', generated.read_text())
+        self.assertEqual(2, len({tuple(o['storage']) for o in group['observations']}))
+        run(self.compile_prepared())
+
+    def test_legacy_output_marker_migration_and_protection(self):
+        source = self.source('legacy.ppc', 'struct Legacy {} enum { one };\n')
+        self.analyze(source, extra=['--prepare'])
+        marker = self.output/'.ppc-const.json'
+        legacy = self.output/'.ppc-close-src.json'
+        marker.rename(legacy)
+        copied = self.output/self.report()['preparation']['units'][0]['file']
+        intact = copied.read_bytes()
+        copied.write_bytes(intact+b'// user edit\n')
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        result = self.analyze(source, extra=['--prepare'], expected=2)
+        self.assertIn('output was edited', result.stderr)
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+        copied.write_bytes(intact)
+        self.analyze(source, extra=['--prepare'])
+        self.assertTrue(marker.is_file())
+        self.assertFalse(legacy.exists())
 
     def test_prepare_nullptr_sources_moves_and_build_systems(self):
         files, header = self.prepare_pointer_fixture()
@@ -1455,7 +1479,7 @@ int main(void) {
             self.assertEqual(data, path.read_bytes())
         for move in report['preparation']['moves']:
             text = (self.output/move['prepared_file']).read_text()
-            self.assertIn('ppc-close-src:', text[move['prepared_start']:move['prepared_end']])
+            self.assertIn('ppc-const:', text[move['prepared_start']:move['prepared_end']])
             self.assertTrue((self.output/move['header']).exists())
         exe = self.compile_prepared()
         self.assertEqual(run(original).stdout, run(exe).stdout)
@@ -1527,7 +1551,7 @@ int main(void) {
         run(self.compile_prepared())
         self.assertEqual(before, source.read_bytes())
         text = (self.output/self.mapping()['units'][0]['planned_file']).read_text()
-        self.assertIn('[ppc-close-src: continuation]', text)
+        self.assertIn('[ppc-const: continuation]', text)
         self.assertIn('/* already commented */', text)
 
     def test_prepare_cmake_and_make_builds_and_regenerates(self):
@@ -1747,7 +1771,7 @@ int main(void) {
                             ('closed', ['--closed-program', '-O2'])]:
             with self.subTest(mode=mode):
                 exe = self.compile_prepared('union-'+mode, flags, env)
-                self.assertEqual('union storage source closure OK\n', run(exe).stdout)
+                self.assertEqual('union const source closure OK: size=24 align=8\n', run(exe).stdout)
                 if mode == 'closed':
                     report = json.loads(Path(str(exe)+'.closed.json').read_text())
                     self.assertEqual(['value'], report['selected_families'])
@@ -1756,7 +1780,7 @@ int main(void) {
         run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler),
             '-DPPC_PREPARED_CLOSED=ON', env=env)
         run(options.cmake, '--build', build, env=env)
-        self.assertEqual('union storage source closure OK\n', run(build/'program').stdout)
+        self.assertEqual('union const source closure OK: size=24 align=8\n', run(build/'program').stdout)
 
     def test_prepare_static_tables_with_existing_llvm_pass(self):
         env = self.llvm_environment()
@@ -2039,9 +2063,11 @@ void function(void) { struct Local {} enum { one }; }
             self.skipTest('installation is checked by the CMake target')
         prefix, moved = self.root/'installed', self.root/'relocated installation'
         run(options.cmake, '--install', options.build_dir, '--prefix', prefix)
+        self.assertTrue((prefix/'bin/ppc-const').is_file())
+        self.assertFalse((prefix/'bin/ppc-close-src').exists())
         prefix.rename(moved)
         source = self.source('installed.ppc', 'struct Installed {} enum { one };\n')
-        self.analyze(source, tool=moved/'bin/ppc-close-src', compiler=False,
+        self.analyze(source, tool=moved/'bin/ppc-const', compiler=False,
                      extra=['--compiler', moved/'bin/ppchibicc', '--prepare'])
         self.assertEqual('candidate', self.report()['generalizations'][0]['status'])
         self.assertEqual('prepared', self.report()['stage'])

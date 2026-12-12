@@ -22,7 +22,7 @@ including optimized code, arrays, records and polymorphic handlers.
 
 ## Building the compiler
 
-The independent [PPC source closure utility](docs/ppc-source-close-ru.md)
+The independent [PPC source closure utility](docs/ppc-const-ru.md)
 accepts source lists or a JSON project and reports closure candidates for
 enum/case/nullptr and unions with explicit sizeof storage.
 With `--prepare` it generates and validates a separate project with closed type
@@ -31,8 +31,9 @@ Original files and translation-unit boundaries are preserved.
 The [nullptr example](examples/source-close/nullptr) collects pointer
 specializations from separate units into a const generalization and preserves
 arrays, assignments and polymorphic calls in the copied project.
-The [union-storage example](examples/source-close/union-storage) closes a fixed
-storage union while retaining its sizeof expression, reserved size and alignment.
+The [union-storage example](examples/source-close/union-storage) emits a const
+union without sizeof, letting the compiler choose its size/alignment from the
+collected alternatives. Rebuild all modules using the compact layout.
 Ordinary C records and typedef dependencies are checked across units before
 closing types; see the [named-type example](examples/source-close/named-types).
 [Fixed arrays](examples/source-close/fixed-arrays) support literal and
