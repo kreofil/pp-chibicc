@@ -1,0 +1,10 @@
+{
+  "schema": "ppchibicc.source-project.v1",
+  "compiler": "ppchibicc",
+  "target": "source-close-recursive-example",
+  "output": "../../../build/source-close-recursive-example",
+  "units": [
+    {"directory": ".", "file": "main.ppc", "arguments": []},
+    {"directory": ".", "file": "extra.ppc", "arguments": []}
+  ]
+}

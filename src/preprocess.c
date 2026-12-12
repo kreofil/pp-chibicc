@@ -639,6 +639,7 @@ static bool expand_macro(Token **rest, Token *tok) {
   // Built-in dynamic macro application such as __LINE__
   if (m->handler) {
     *rest = m->handler(tok);
+    (*rest)->origin = tok;
     (*rest)->next = tok->next;
     return true;
   }
@@ -830,11 +831,17 @@ static Token *include_file(Token *tok, char *path, Token *filename_tok) {
 // Read #line arguments
 static void read_line_marker(Token **rest, Token *tok) {
   Token *start = tok;
+  // The directive's operands form an isolated preprocessing input. The outer
+  // file can still be inside an include guard or another conditional group.
+  CondIncl *saved_cond_incl = cond_incl;
+  cond_incl = NULL;
   tok = preprocess(copy_line(rest, tok));
+  cond_incl = saved_cond_incl;
 
   if (tok->kind != TK_NUM || tok->ty->kind != TY_INT)
     error_tok(tok, "invalid line marker");
-  start->file->line_delta = tok->val - start->line_no;
+  // #line assigns the requested number to the following physical line.
+  start->file->line_delta = tok->val - start->line_no - 1;
 
   tok = tok->next;
   if (tok->kind == TK_EOF)
@@ -852,6 +859,12 @@ static Token *preprocess2(Token *tok) {
   Token *cur = &head;
 
   while (tok->kind != TK_EOF) {
+    // A macro invocation disappears from the output token list. Preserve its
+    // logical location before later #line directives change the file state.
+    if (!tok->origin) {
+      tok->line_delta = tok->file->line_delta;
+      tok->filename = tok->file->display_name;
+    }
     // If it is a macro, expand it.
     if (expand_macro(&tok, tok))
       continue;

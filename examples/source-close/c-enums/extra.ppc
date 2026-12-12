@@ -1,0 +1,35 @@
+#include "types.pph"
+
+Value + { enum TokenKind direct; KindAlias alias; Node node; TokenKind values[3]; };
+int code<Value *value>(void) { return -1; }
+int code<Value.kind *value>(void) { return value->kind + value->status; }
+int code<Value.direct *value>(void) { return value->direct + value->status; }
+int code<Value.alias *value>(void) { return value->alias + value->status; }
+int code<Value.node *value>(void) {
+  int sum = value->status;
+  for (Node *node = &value->node; node; node = node->next) sum += node->kind;
+  return sum;
+}
+int code<Value.values *value>(void) {
+  return value->status + value->values[0] + value->values[1] + value->values[2];
+}
+
+int from_extra(void) {
+  Value.direct direct;
+  direct.status = STATUS_EMPTY;
+  direct.direct = TOKEN_NAME;
+  Value.alias alias;
+  alias.status = STATUS_BAD;
+  alias.alias = TOKEN_ERROR;
+  Node tail = {TOKEN_NAME, 0};
+  Value.node node;
+  node.status = STATUS_OK;
+  node.node.kind = TOKEN_INTEGER;
+  node.node.next = &tail;
+  Value.values values;
+  values.status = STATUS_EMPTY;
+  values.values[0] = TOKEN_END;
+  values.values[1] = TOKEN_INTEGER;
+  values.values[2] = TOKEN_NAME;
+  return code<&direct>() + code<&alias>() + code<&node>() + code<&values>();
+}

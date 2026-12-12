@@ -1,0 +1,18 @@
+#include "types.pph"
+
+Figure + { Coordinate point; PairPtr pointer; CNumber number; };
+int measure<Figure *value>(void) { return 0; }
+int measure<Figure.pair *value>(void) {
+  return (int)value->pair.point.x + (int)value->pair.point.y + value->pair.count + value->label.value;
+}
+int measure<Figure.point *value>(void) {
+  return (int)value->point.x + (int)value->point.y + value->label.value;
+}
+
+int from_extra(void) {
+  Figure.point value;
+  value.point.x = 3;
+  value.point.y = 4;
+  value.label.value = 5;
+  return measure<&value>();
+}

@@ -1,0 +1,20 @@
+#include "types.pph"
+
+FigureAlias + { Triangle *trian; int *number; void *raw; };
+int value<Figure *figure>(void) { return -1; }
+int value<Figure.void *figure>(void) { return figure->color; }
+int value<Figure.rect *figure>(void) { return figure->color + figure->rect->x + figure->rect->y; }
+int value<Figure.box *figure>(void) { return figure->color + figure->box->x; }
+int value<Figure.trian *figure>(void) {
+  return figure->color + figure->trian->a + figure->trian->b + figure->trian->c;
+}
+int value<Figure.number *figure>(void) { return figure->color + *figure->number; }
+
+int from_extra(void) {
+  Triangle triangle = {3, 4, 5};
+  int number = 42;
+  Figure.trian trian = {4, &triangle};
+  Figure.number integer = {1, &number};
+  Figure.raw raw = {6, &triangle};
+  return value<&trian>() + value<&integer>() + value<&raw>();
+}

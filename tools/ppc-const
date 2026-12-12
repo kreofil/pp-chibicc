@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Copy explicitly listed PPC files and collect specializations into const headers."""
+import argparse
+from dataclasses import dataclass
+import glob
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+
+LEX = re.compile(r'''(?P<skip>\s+|\ufeff|//(?:\\\r?\n|[^\n])*|/\*.*?\*/)|
+    (?P<literal>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|
+    (?P<directive>\#(?:\\\r?\n|[^\n])*)|(?P<word>[A-Za-z_][A-Za-z_0-9]*)|
+    (?P<symbol>.)''', re.S | re.X)
+KINDS = {'enum', 'case', 'nullptr', 'union'}
+PAIRS = {'(': ')', '[': ']', '{': '}'}
+
+
+@dataclass
+class Token:
+    text: str
+    start: int
+    end: int
+    kind: str
+    conditional: bool = False
+
+
+@dataclass
+class Declaration:
+    name: str
+    path: Path
+    start: int
+    end: int
+    body: str
+    last: str
+    prefix: str = ''
+    kind: str = ''
+    closed: bool = False
+    sized: bool = False
+    tail: str = ''
+    typedef: bool = False
+    tagged: bool = False
+    leader: str = ''
+
+
+def word(text):
+    return re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', text) is not None
+
+
+def tokens(text):
+    result = [Token(m[0], m.start(), m.end(), m.lastgroup)
+              for m in LEX.finditer(text) if m.lastgroup != 'skip']
+    guard = False
+    if len(result) >= 2 and result[0].kind == result[1].kind == 'directive':
+        first, second = [re.sub(r'/\*.*?\*/|//[^\n]*', '', t.text).strip() for t in result[:2]]
+        match = re.fullmatch(r'#\s*(?:ifndef\s+(\w+)|if\s+!\s*defined\s*\(?\s*(\w+)\s*\)?)\s*', first)
+        if match:
+            guard = bool(re.match(r'#\s*define\s+'+(match[1] or match[2])+r'(?:\s|$)', second))
+    conditions, code = [], []
+    for i, token in enumerate(result):
+        if token.kind == 'directive':
+            match = re.match(r'#\s*(\w+)', token.text)
+            directive = match[1] if match else ''
+            if directive in ('if', 'ifdef', 'ifndef'):
+                conditions.append(not (guard and i == 0))
+            elif directive in ('else', 'elif') and conditions:
+                conditions[-1] = True
+            elif directive == 'endif' and conditions:
+                conditions.pop()
+        token.conditional = any(conditions)
+        code.append(token)
+    return code
+
+
+def delimiters(code, path):
+    stack, matching = [], {}
+    for i, token in enumerate(code):
+        if token.kind in ('directive', 'literal'):
+            continue
+        if token.text in PAIRS:
+            stack.append(i)
+        elif token.text in PAIRS.values():
+            if not stack or PAIRS[code[stack[-1]].text] != token.text:
+                raise ValueError(str(path)+': unbalanced delimiters')
+            matching[stack.pop()] = i
+    if stack:
+        raise ValueError(str(path)+': unbalanced delimiters')
+    return matching
+
+
+def scan(path, text, aliases):
+    raw = tokens(text)
+    code = [t for t in raw if t.kind != 'directive']
+    matching = delimiters(code, path)
+    def after_attributes(index):
+        while (index+1 < len(code) and code[index].text in ('__attribute__', '__declspec') and
+               code[index+1].text == '(' and index+1 in matching):
+            index = matching[index+1]+1
+        return index
+    found, i = [], 0
+    while i < len(code):
+        t = code[i].text
+        # Simple global aliases are sufficient to resolve Name + { ... }.
+        if t == 'typedef':
+            part = [x.text for x in code[i:i+5]]
+            if len(part) >= 5 and part[1] == 'struct' and part[4] == ';':
+                aliases[part[3]] = None if code[i].conditional else part[2]
+            elif len(part) >= 4 and word(part[1]) and word(part[2]) and part[3] == ';':
+                aliases[part[2]] = None if code[i].conditional else part[1]
+        tag = after_attributes(i+1) if t == 'struct' else i
+        if tag < len(code) and word(code[tag].text):
+            name, j = code[tag].text, after_attributes(tag+1) if t == 'struct' else tag+1
+            extension = j+1 < len(code) and code[j].text == '+' and code[j+1].text == '{'
+            definition = t == 'struct' and j in matching and code[j].text == '{'
+            if extension:
+                opening, kind, prefix, sized = j+1, '', '', False
+            elif definition:
+                k = matching[j]+1
+                if k >= len(code) or code[k].text not in KINDS:
+                    i = matching[j]+1
+                    continue
+                kind, opening = code[k].text, k+1
+                sized = kind == 'union' and opening < len(code) and code[opening].text == 'sizeof'
+                if sized:
+                    opening += 1
+                    if opening not in matching or code[opening].text != '(':
+                        raise ValueError(str(path)+': expected sizeof(...) storage')
+                    opening = matching[opening]+1
+                prefix = text[code[i].start:code[k].end]
+            else:
+                opening = None
+            if opening is not None:
+                if opening not in matching or code[opening].text != '{':
+                    raise ValueError(str(path)+': expected a specialization block')
+                closing = matching[opening]
+                finish = closing+1
+                while finish < len(code) and code[finish].text != ';':
+                    finish = matching[finish]+1 if finish in matching else finish+1
+                if finish >= len(code):
+                    raise ValueError(str(path)+': expected a declaration ending with ;')
+                start = i
+                if not extension:
+                    while start and code[start-1].text in ('typedef', 'const', 'volatile', 'static', 'extern', '_Thread_local'):
+                        start -= 1
+                begin, end = code[start].start, code[finish].end
+                if code[i].conditional or any(x.kind == 'directive' and begin <= x.start < end for x in raw):
+                    raise ValueError(str(path)+': select one preprocessor configuration before moving '+name)
+                tail_start = closing+1
+                closed = tail_start < finish and code[tail_start].text == 'const'
+                if closed:
+                    tail_start += 1
+                tail = text[code[tail_start].start:code[finish].start] if tail_start < finish else ''
+                is_typedef = any(x.text == 'typedef' for x in code[start:i])
+                if is_typedef:
+                    names = ''.join(x.text+' ' for x in code[tail_start:finish])
+                    for alias in names.split(','):
+                        if word(alias.strip()):
+                            aliases[alias.strip()] = name
+                body = text[code[opening].end:code[closing].start]
+                last = code[closing-1].text if closing > opening+1 else ''
+                found.append(Declaration(name, path, begin, end, body, last, prefix, kind,
+                                         closed, sized, tail, is_typedef, t == 'struct',
+                                         text[code[start].start:code[i].start]))
+                i = finish+1
+                continue
+        # Ordinary C records and function bodies are copied, not analyzed.
+        i = matching[i]+1 if i in matching else i+1
+    return found
+
+
+def canonical(name, aliases):
+    seen = set()
+    while name in aliases and aliases[name] != name:
+        if aliases[name] is None:
+            raise ValueError('select one preprocessor configuration for alias '+name)
+        if name in seen:
+            raise ValueError('cyclic alias: '+name)
+        seen.add(name)
+        name = aliases[name]
+    return name
+
+
+def comment(fragment):
+    # Prevent a trailing backslash from extending a // comment over active code.
+    return '\n'.join('//| '+line+(' [moved]' if line.rstrip().endswith('\\') else '')
+                     for line in fragment.splitlines())
+
+
+def header_types(contents):
+    """Index spelled type names in selected headers, without resolving C types."""
+    providers = {}
+    for path, text in contents.items():
+        if path.suffix not in ('.h', '.pph'):
+            continue
+        code = [t for t in tokens(text) if t.kind != 'directive']
+        matching, names, i = delimiters(code, path), set(), 0
+        while i < len(code):
+            if (code[i].text in ('struct', 'union', 'enum') and i+2 < len(code)
+                    and word(code[i+1].text) and code[i+2].text == '{'):
+                names.add(code[i+1].text)
+            if code[i].text == 'typedef':
+                # Collapse nested bodies/array bounds; retain declarator names.
+                part, j = [], i+1
+                while j < len(code) and code[j].text != ';':
+                    if j in matching:
+                        if code[j].text == '(' and j+2 < matching[j] and code[j+1].text == '*':
+                            names.add(code[j+2].text)
+                        part += [code[j].text, code[matching[j]].text]
+                        j = matching[j]+1
+                    else:
+                        part.append(code[j].text)
+                        j += 1
+                names.update(re.findall(r'\b([A-Za-z_]\w*)\s*(?:\[\s*\]\s*|\(\s*\)\s*)*(?=,|;)',
+                                        ' '.join(part)+' ;'))
+            i = matching[i]+1 if i in matching else i+1
+        names.difference_update(('void', 'char', 'short', 'int', 'long', 'float', 'double',
+                                 'signed', 'unsigned', '_Bool', 'bool', 'const', 'volatile',
+                                 'restrict', '_Atomic', '__attribute__', '__declspec'))
+        for name in names:
+            providers.setdefault(name, []).append(path)
+    return providers
+
+
+def closed_header(name, base, extensions, includes):
+    body, populated, comma = '', False, False
+    for item in [base]+extensions:
+        if base.kind == 'enum' and populated and item.last and not comma:
+            body += '\n,\n'
+        body += item.body+'\n'
+        if item.last:
+            populated, comma = True, item.last == ','
+    guard = 'PPC_CONST_'+name+'_PPH'
+    return ('#ifndef '+guard+'\n#define '+guard+'\n'+includes+base.prefix+' {\n'+body+
+            '} const;\n#endif\n')
+
+
+def transform(contents, root):
+    aliases, declarations = {}, []
+    for path, text in contents.items():
+        declarations += scan(path, text, aliases)
+    groups = {}
+    for item in declarations:
+        name = item.name if item.kind or item.tagged else canonical(item.name, aliases)
+        groups.setdefault(name, []).append(item)
+    providers = header_types(contents)
+    edits, generated = {}, {}
+    for name, items in groups.items():
+        bases = [d for d in items if d.kind]
+        extensions = [d for d in items if not d.kind]
+        if len(bases) != 1:
+            raise ValueError(name+': explicitly list exactly one definition file')
+        base = bases[0]
+        if base.closed and extensions:
+            raise ValueError(name+': a const generalization cannot have extensions')
+        if base.closed and not (base.kind == 'union' and base.sized):
+            continue
+        if base.kind == 'union' and not base.sized:
+            raise ValueError(name+': open union without sizeof is not supported')
+        header = base.path.relative_to(root).parent/('ppc-const-'+name+'.pph')
+        if header in generated or root/header in contents:
+            raise ValueError('generated header would overwrite a selected file: '+str(header))
+        referenced = {t.text for item in items for t in tokens(item.prefix+' '+item.body)
+                      if t.kind == 'word'}
+        referenced.discard(name)
+        dependencies = {path for name in referenced for path in providers.get(name, [])
+                        if path != base.path}
+        includes = ''.join('#include "'+Path(os.path.relpath(path, (root/header).parent)).as_posix()+'"\n'
+                           for path in contents if path in dependencies)
+        generated[header] = closed_header(name, base, extensions, includes)
+        for item in items:
+            replacement = '\n'+comment(contents[item.path][item.start:item.end])+'\n'
+            if item.kind:
+                include = Path(os.path.relpath(root/header, item.path.parent)).as_posix()
+                replacement += '#include "'+include+'"\n'
+                if item.tail.strip():
+                    replacement += item.leader+'struct '+item.name+' '+item.tail+';\n'
+            edits.setdefault(item.path, []).append((item.start, item.end, replacement))
+    output = {}
+    for path, text in contents.items():
+        for start, end, replacement in sorted(edits.get(path, []), reverse=True):
+            text = text[:start]+replacement+text[end:]
+        output[path.relative_to(root)] = text
+    output.update(generated)
+    return output, len(generated)
+
+
+def inputs(args):
+    entries = []
+    if args.files_from:
+        listing = args.files_from.resolve()
+        entries += [(listing.parent, line.strip()) for line in listing.read_text(encoding='utf-8-sig').splitlines()
+                    if line.strip() and not line.lstrip().startswith('#')]
+    entries += [(Path.cwd(), str(path)) for path in args.files]
+    paths = []
+    for parent, pattern in entries:
+        literal = parent/pattern
+        search = pattern if Path(pattern).is_absolute() else str(Path(glob.escape(str(parent)))/pattern)
+        matches = ([literal] if literal.is_file() else
+                   [Path(p) for p in sorted(glob.glob(search, recursive=True)) if Path(p).is_file()])
+        if not matches:
+            raise ValueError('file or pattern matches no files: '+str(literal))
+        paths += matches
+    paths = list(dict.fromkeys(path.resolve() for path in paths))
+    if not paths:
+        raise ValueError('list source/header files explicitly or use --files-from')
+    root = args.root.resolve() if args.root else Path(os.path.commonpath([str(p.parent) for p in paths]))
+    for path in paths:
+        if not path.is_file() or root not in path.parents:
+            raise ValueError('file must exist inside --root: '+str(path))
+    return root, {path: path.read_bytes().decode('utf-8') for path in paths}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('files', nargs='*', type=Path, help='files or glob patterns (*, ?, [...], **)')
+    parser.add_argument('--files-from', type=Path, help='UTF-8 list: one path/glob per line, relative to the list')
+    parser.add_argument('--root', type=Path, help='root of the copied tree; default: common parent of inputs')
+    parser.add_argument('--out', required=True, type=Path, help='new or empty destination directory')
+    args = parser.parse_args()
+    try:
+        output = args.out.absolute()
+        if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
+            raise ValueError('destination must be new or empty: '+str(output))
+        root, contents = inputs(args)
+        files, count = transform(contents, root)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.ppc-const-', dir=output.parent) as temporary:
+            staged = Path(temporary)/'project'
+            staged.mkdir()
+            for relative, text in files.items():
+                path = staged/relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(text.encode('utf-8'))
+            if output.exists():
+                output.rmdir()
+            staged.rename(output)
+        print('ppc-const: '+str(len(contents))+' files copied, '+str(count)+' const headers; '+str(output))
+        print('copied tree root: '+str(root))
+        return 0
+    except (OSError, UnicodeError, ValueError) as error:
+        print('ppc-const: '+str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

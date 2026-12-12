@@ -1,0 +1,15 @@
+#ifndef FIXED_ARRAY_TYPES
+#define FIXED_ARRAY_TYPES
+typedef int Row[3];
+typedef Row Matrix[2];
+typedef struct Point { int x; } Point;
+typedef struct Block {
+  char name[8];
+  int counts[2];
+  Point points[2];
+} Block;
+
+typedef struct Data { char label[8]; } case { int numbers[2][3]; } Data;
+int total<Data *value>(void) = 0;
+int from_extra(void);
+#endif

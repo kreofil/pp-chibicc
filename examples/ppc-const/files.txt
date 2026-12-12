@@ -1,0 +1,3 @@
+# Only files selected by these patterns are copied and inspected.
+original/include/*.pph
+original/src/*.ppc

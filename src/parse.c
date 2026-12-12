@@ -2650,6 +2650,7 @@ static bool is_const_expr(Node *node) {
   case ND_SUB:
   case ND_MUL:
   case ND_DIV:
+  case ND_MOD:
   case ND_BITAND:
   case ND_BITOR:
   case ND_BITXOR:
@@ -2659,9 +2660,14 @@ static bool is_const_expr(Node *node) {
   case ND_NE:
   case ND_LT:
   case ND_LE:
-  case ND_LOGAND:
-  case ND_LOGOR:
     return is_const_expr(node->lhs) && is_const_expr(node->rhs);
+  case ND_LOGAND:
+  case ND_LOGOR: {
+    if (!is_const_expr(node->lhs))
+      return false;
+    bool skip = node->kind == ND_LOGAND ? !eval_truth(node->lhs) : eval_truth(node->lhs);
+    return skip || is_const_expr(node->rhs);
+  }
   case ND_COND:
     if (!is_const_expr(node->cond))
       return false;

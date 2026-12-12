@@ -3,6 +3,61 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
+The compact tools/ppc-const transformer reads only explicitly listed files:
+command-line paths or a UTF-8 list with one path per line. Both also accept glob
+patterns (*, ?, character sets and recursive **), relative to the current
+directory or the list's own directory respectively. Matches are sorted per
+pattern, duplicates removed after expansion and directory matches ignored.
+An unmatched entry fails before output creation; exact existing filenames take
+precedence over glob interpretation. No implicit include discovery is added.
+It creates a separate copy of that selection, retaining the relative directory
+tree. Global named
+PPC definitions/extensions are collected with lexical delimiter matching;
+specialization fragments are kept verbatim, declarations in copied files are
+commented, aliases restored and one ppc-const-Name.pph header emitted per type.
+Const union results omit sizeof, including normalization of already const sized
+unions. Already const unsized forms are retained; open unsized input is deferred.
+The script indexes spelled record/typedef names in explicitly selected .h/.pph
+files. Generated const headers include the matching payload-type headers before
+the generalization, with relative paths, preserving types formerly visible only
+after including an extension header. Anonymous-record typedefs, simple aliases
+and pointer payloads are covered; unrelated headers are not added. This fixes
+the adapter pattern where figure.h precedes rectangle.h/triangle.h/circle.h.
+Payload headers must be self-contained and independent of the family being
+defined; source-local payload types must be put in an explicitly selected header.
+The script invokes no compiler/preprocessor and performs no C type/expression
+resolution. It does not follow or rewrite existing includes, copy unlisted files,
+emit JSON/.i/maps or generate build systems. The programmer selects one complete
+configuration and supplies build settings. Conditional
+PPC declarations outside ordinary include guards require explicit resolution.
+Destination directories must be new or empty, so original/previous files stay
+protected without ownership manifests or hashes.
+
+examples/ppc-const demonstrates a text selection and handwritten CMake combining
+copied PPC units with an original plain-C source and unselected helper header.
+Twelve integration scenarios cover all four forms, aliases, raw complex fields,
+trailing enum commas, comments/literals, CRLF, path/list resolution, unchanged
+includes/originals, unlisted headers, output protection, native/LLVM O0/O2/closed
+builds and installation. Glob checks cover literal CLI patterns, list-relative
+parents, deterministic enum order, overlap, recursive selection, spaces and
+brackets in paths, unmatched patterns and directories. A separate-unit
+regression verifies automatic imports
+of named/anonymous payload records, aliases and pointer types when extension
+headers include the family first. test-ppc-const joins test-all and LLVM CI.
+
+The previous implementation is preserved unchanged in tools/ppc-const-old with
+its JSON project format, preprocessor/type graph/evaluator and ownership checks.
+Its documentation and 116-test optional target are retained as
+ppc-const-old-ru.md and test-ppc-const-old. Both executables are installed.
+The compiler implementation and registration ABI are unchanged by this rewrite;
+const-union value layouts can shrink and require rebuilding affected modules.
+
+Standard #line handling now isolates operand preprocessing from outer #if
+groups, allowing directives inside include guards. The requested number applies
+to the following line (correcting an existing off-by-one); nested conditions and
+macro operands are covered in test/line.c. Prepared copies use these directives
+to retain original __FILE__/__LINE__ values around moved code.
+
 Case generalizations now require an explicit type for every specialization
 declaration, including default and + extensions. Tag-only alternatives use
 void (including comma-separated declarators). Bare-name extensions no longer

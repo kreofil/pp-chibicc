@@ -22,6 +22,22 @@ including optimized code, arrays, records and polymorphic handlers.
 
 ## Building the compiler
 
+The compact [ppc-const source transformer](docs/ppc-const-ru.md) copies only
+explicitly listed implementation/header files into a separate directory and
+collects PPC specializations into const headers. Lists use one path per line;
+both lists and command-line arguments accept glob patterns such as `*.h`,
+`../*.ppc` and `src/**/*.ppc`.
+Generated headers import payload types from the explicitly selected type headers
+using relative includes, retaining dependencies previously local to extensions.
+The original project, include directives and specialization text are preserved;
+no preprocessor, type evaluator, JSON reports or generated build files are used.
+Relative directories and short header names are retained. Const unions omit
+sizeof so the compiler chooses their compact size/alignment.
+The [small example](examples/ppc-const) supplies a CMake build combining copied
+PPC units with an unmodified C source/header from the original project.
+The previous full implementation is preserved as [ppc-const-old](docs/ppc-const-old-ru.md)
+with its optional test-ppc-const-old target.
+
 The project uses an out-of-source CMake build. Compiler sources stay in `src`,
 intermediate results are written to `build`, and the successful user-facing
 compiler is copied to `bin/ppchibicc`.
