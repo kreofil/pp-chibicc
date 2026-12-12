@@ -4,8 +4,14 @@ This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
 The compact tools/ppc-const transformer reads only explicitly listed files:
-command-line paths or a UTF-8 list with one path per line. It creates a separate
-copy of that selection, retaining the relative directory tree. Global named
+command-line paths or a UTF-8 list with one path per line. Both also accept glob
+patterns (*, ?, character sets and recursive **), relative to the current
+directory or the list's own directory respectively. Matches are sorted per
+pattern, duplicates removed after expansion and directory matches ignored.
+An unmatched entry fails before output creation; exact existing filenames take
+precedence over glob interpretation. No implicit include discovery is added.
+It creates a separate copy of that selection, retaining the relative directory
+tree. Global named
 PPC definitions/extensions are collected with lexical delimiter matching;
 specialization fragments are kept verbatim, declarations in copied files are
 commented, aliases restored and one ppc-const-Name.pph header emitted per type.
@@ -29,10 +35,13 @@ protected without ownership manifests or hashes.
 
 examples/ppc-const demonstrates a text selection and handwritten CMake combining
 copied PPC units with an original plain-C source and unselected helper header.
-Ten integration scenarios cover all four forms, aliases, raw complex fields,
+Twelve integration scenarios cover all four forms, aliases, raw complex fields,
 trailing enum commas, comments/literals, CRLF, path/list resolution, unchanged
 includes/originals, unlisted headers, output protection, native/LLVM O0/O2/closed
-builds and installation. A separate-unit regression verifies automatic imports
+builds and installation. Glob checks cover literal CLI patterns, list-relative
+parents, deterministic enum order, overlap, recursive selection, spaces and
+brackets in paths, unmatched patterns and directories. A separate-unit
+regression verifies automatic imports
 of named/anonymous payload records, aliases and pointer types when extension
 headers include the family first. test-ppc-const joins test-all and LLVM CI.
 

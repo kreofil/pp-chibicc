@@ -1,4 +1,3 @@
-# Only these files are copied and inspected.
-original/include/figures.pph
-original/src/main.ppc
-original/src/extra.ppc
+# Only files selected by these patterns are copied and inspected.
+original/include/*.pph
+original/src/*.ppc

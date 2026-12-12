@@ -2,6 +2,7 @@
 """Copy explicitly listed PPC files and collect specializations into const headers."""
 import argparse
 from dataclasses import dataclass
+import glob
 import os
 from pathlib import Path
 import re
@@ -286,12 +287,21 @@ def transform(contents, root):
 
 
 def inputs(args):
-    paths = []
+    entries = []
     if args.files_from:
         listing = args.files_from.resolve()
-        paths += [listing.parent/line.strip() for line in listing.read_text(encoding='utf-8-sig').splitlines()
-                  if line.strip() and not line.lstrip().startswith('#')]
-    paths += args.files
+        entries += [(listing.parent, line.strip()) for line in listing.read_text(encoding='utf-8-sig').splitlines()
+                    if line.strip() and not line.lstrip().startswith('#')]
+    entries += [(Path.cwd(), str(path)) for path in args.files]
+    paths = []
+    for parent, pattern in entries:
+        literal = parent/pattern
+        search = pattern if Path(pattern).is_absolute() else str(Path(glob.escape(str(parent)))/pattern)
+        matches = ([literal] if literal.is_file() else
+                   [Path(p) for p in sorted(glob.glob(search, recursive=True)) if Path(p).is_file()])
+        if not matches:
+            raise ValueError('file or pattern matches no files: '+str(literal))
+        paths += matches
     paths = list(dict.fromkeys(path.resolve() for path in paths))
     if not paths:
         raise ValueError('list source/header files explicitly or use --files-from')
@@ -304,8 +314,8 @@ def inputs(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('files', nargs='*', type=Path)
-    parser.add_argument('--files-from', type=Path, help='UTF-8 list: one path per line, relative to the list')
+    parser.add_argument('files', nargs='*', type=Path, help='files or glob patterns (*, ?, [...], **)')
+    parser.add_argument('--files-from', type=Path, help='UTF-8 list: one path/glob per line, relative to the list')
     parser.add_argument('--root', type=Path, help='root of the copied tree; default: common parent of inputs')
     parser.add_argument('--out', required=True, type=Path, help='new or empty destination directory')
     args = parser.parse_args()

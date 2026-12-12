@@ -131,6 +131,60 @@ int main(void) {
         run(options.compiler, self.output/source.name, '-o', executable)
         run(executable)
 
+    def test_globs_in_lists_and_cli_preserve_selection_order(self):
+        project = self.root/'a [project]'
+        header = self.source('a [project]/inc/colors.pph', '''#ifndef COLORS_H
+#define COLORS_H
+typedef struct Color {} enum { red } Color;
+#endif
+''')
+        alpha = self.source('a [project]/src/alpha.ppc', '''#include "../inc/colors.pph"
+Color + { green };
+''')
+        beta = self.source('a [project]/src/beta.ppc', '''#include "../inc/colors.pph"
+Color + { blue };
+''')
+        main = self.source('a [project]/src/main.c', '''#include "../inc/colors.pph"
+int main(void) { return get_spec_size(Color)!=4; }
+''')
+        extra = self.source('a [project]/src/deeper/extra.ppc', 'int extra;\n')
+        literal = self.source('a [project]/inc/literal[1].h', 'typedef int Count;\n')
+        listing = self.source('a [project]/lists/files.txt',
+                              '../inc/*.pph\n../src/*.ppc\n../src/main.c\n../src/alpha.ppc\n')
+        result = self.prepare(alpha, extra=['--files-from', listing])
+        self.assertIn('4 files copied', result.stdout)
+        self.assertEqual({'inc/colors.pph', 'inc/ppc-const-Color.pph',
+                          'src/alpha.ppc', 'src/beta.ppc', 'src/main.c'},
+                         {p.relative_to(self.output).as_posix() for p in self.output.rglob('*') if p.is_file()})
+        generated = (self.output/'inc/ppc-const-Color.pph').read_text()
+        self.assertLess(generated.index('red'), generated.index('green'))
+        self.assertLess(generated.index('green'), generated.index('blue'))
+        cli = self.root/'cli-output'
+        run(sys.executable, self.tool, 'inc/*.pph', 'src/[ab]*.ppc', 'src/?lpha.ppc', 'src/main.c',
+            '--out', cli, cwd=project)
+        self.assertEqual(generated, (cli/'inc/ppc-const-Color.pph').read_text())
+        executable = self.root/'glob-program'
+        run(options.compiler, *sorted((cli/'src').glob('*.ppc')), cli/'src/main.c', '-o', executable)
+        run(executable)
+        recursive = self.root/'recursive-output'
+        run(sys.executable, self.tool, 'inc/*.pph', 'src/**/*.ppc', 'src/main.c', 'inc/literal[1].h',
+            '--out', recursive, cwd=project)
+        self.assertEqual(extra.read_bytes(), (recursive/'src/deeper/extra.ppc').read_bytes())
+        self.assertEqual(literal.read_bytes(), (recursive/'inc/literal[1].h').read_bytes())
+        for path in (header, alpha, beta, main):
+            self.assertTrue(path.is_file())
+
+    def test_unmatched_globs_fail_and_directory_matches_are_ignored(self):
+        source = self.source('selected/a.c', 'int a;\n')
+        directory = self.root/'selected/dir.c'
+        directory.mkdir()
+        result = self.prepare(source, self.root/'selected/*.ppc', expected=1)
+        self.assertIn('pattern matches no files', result.stderr)
+        self.assertFalse(self.output.exists())
+        self.prepare(self.root/'selected/*.c')
+        self.assertEqual([source.name], [p.name for p in self.output.iterdir()])
+        self.assertEqual(source.read_bytes(), (self.output/source.name).read_bytes())
+
     def test_ordinary_crlf_file_is_byte_identical(self):
         source = self.source('ordinary.c', '// struct Fake {} case {};\r\nchar *s="{ }";\r\nint x;\r\n')
         self.prepare(source)

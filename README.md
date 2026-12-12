@@ -24,7 +24,9 @@ including optimized code, arrays, records and polymorphic handlers.
 
 The compact [ppc-const source transformer](docs/ppc-const-ru.md) copies only
 explicitly listed implementation/header files into a separate directory and
-collects PPC specializations into const headers. Lists use one path per line.
+collects PPC specializations into const headers. Lists use one path per line;
+both lists and command-line arguments accept glob patterns such as `*.h`,
+`../*.ppc` and `src/**/*.ppc`.
 Generated headers import payload types from the explicitly selected type headers
 using relative includes, retaining dependencies previously local to extensions.
 The original project, include directives and specialization text are preserved;
