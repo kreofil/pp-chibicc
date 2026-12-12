@@ -187,7 +187,42 @@ def comment(fragment):
                      for line in fragment.splitlines())
 
 
-def closed_header(name, base, extensions):
+def header_types(contents):
+    """Index spelled type names in selected headers, without resolving C types."""
+    providers = {}
+    for path, text in contents.items():
+        if path.suffix not in ('.h', '.pph'):
+            continue
+        code = [t for t in tokens(text) if t.kind != 'directive']
+        matching, names, i = delimiters(code, path), set(), 0
+        while i < len(code):
+            if (code[i].text in ('struct', 'union', 'enum') and i+2 < len(code)
+                    and word(code[i+1].text) and code[i+2].text == '{'):
+                names.add(code[i+1].text)
+            if code[i].text == 'typedef':
+                # Collapse nested bodies/array bounds; retain declarator names.
+                part, j = [], i+1
+                while j < len(code) and code[j].text != ';':
+                    if j in matching:
+                        if code[j].text == '(' and j+2 < matching[j] and code[j+1].text == '*':
+                            names.add(code[j+2].text)
+                        part += [code[j].text, code[matching[j]].text]
+                        j = matching[j]+1
+                    else:
+                        part.append(code[j].text)
+                        j += 1
+                names.update(re.findall(r'\b([A-Za-z_]\w*)\s*(?:\[\s*\]\s*|\(\s*\)\s*)*(?=,|;)',
+                                        ' '.join(part)+' ;'))
+            i = matching[i]+1 if i in matching else i+1
+        names.difference_update(('void', 'char', 'short', 'int', 'long', 'float', 'double',
+                                 'signed', 'unsigned', '_Bool', 'bool', 'const', 'volatile',
+                                 'restrict', '_Atomic', '__attribute__', '__declspec'))
+        for name in names:
+            providers.setdefault(name, []).append(path)
+    return providers
+
+
+def closed_header(name, base, extensions, includes):
     body, populated, comma = '', False, False
     for item in [base]+extensions:
         if base.kind == 'enum' and populated and item.last and not comma:
@@ -196,7 +231,7 @@ def closed_header(name, base, extensions):
         if item.last:
             populated, comma = True, item.last == ','
     guard = 'PPC_CONST_'+name+'_PPH'
-    return ('#ifndef '+guard+'\n#define '+guard+'\n'+base.prefix+' {\n'+body+
+    return ('#ifndef '+guard+'\n#define '+guard+'\n'+includes+base.prefix+' {\n'+body+
             '} const;\n#endif\n')
 
 
@@ -208,6 +243,7 @@ def transform(contents, root):
     for item in declarations:
         name = item.name if item.kind or item.tagged else canonical(item.name, aliases)
         groups.setdefault(name, []).append(item)
+    providers = header_types(contents)
     edits, generated = {}, {}
     for name, items in groups.items():
         bases = [d for d in items if d.kind]
@@ -224,7 +260,14 @@ def transform(contents, root):
         header = base.path.relative_to(root).parent/('ppc-const-'+name+'.pph')
         if header in generated or root/header in contents:
             raise ValueError('generated header would overwrite a selected file: '+str(header))
-        generated[header] = closed_header(name, base, extensions)
+        referenced = {t.text for item in items for t in tokens(item.prefix+' '+item.body)
+                      if t.kind == 'word'}
+        referenced.discard(name)
+        dependencies = {path for name in referenced for path in providers.get(name, [])
+                        if path != base.path}
+        includes = ''.join('#include "'+Path(os.path.relpath(path, (root/header).parent)).as_posix()+'"\n'
+                           for path in contents if path in dependencies)
+        generated[header] = closed_header(name, base, extensions, includes)
         for item in items:
             replacement = '\n'+comment(contents[item.path][item.start:item.end])+'\n'
             if item.kind:

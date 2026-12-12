@@ -137,6 +137,79 @@ int main(void) {
         self.assertEqual(source.read_bytes(), (self.output/source.name).read_bytes())
         self.assertEqual([source.name], [p.name for p in self.output.iterdir()])
 
+    def test_specialization_type_headers_remain_visible(self):
+        family = self.source('inc/figure.h', '''#ifndef FIGURE_H
+#define FIGURE_H
+typedef struct Figure {} case {} Figure;
+#endif
+''')
+        rectangle = self.source('types/rectangle.h', '''#ifndef RECTANGLE_H
+#define RECTANGLE_H
+typedef struct Rectangle { int x, y; } Rectangle;
+#endif
+''')
+        aliases = self.source('types/aliases.h', '''#ifndef ALIASES_H
+#define ALIASES_H
+#include "rectangle.h"
+typedef Rectangle Rect;
+#endif
+''')
+        triangle = self.source('types/triangle.h', '''#ifndef TRIANGLE_H
+#define TRIANGLE_H
+typedef struct { int a, b, c; } Triangle;
+#endif
+''')
+        circle = self.source('types/circle.h', '''#ifndef CIRCLE_H
+#define CIRCLE_H
+struct Circle { int r; };
+#endif
+''')
+        unrelated = self.source('types/unrelated.h', '''#error unrelated header must not be included
+typedef int (*UnusedCallback)(int);
+''')
+        extensions = []
+        for name, payload in [('rectangle', 'Rect rect;'), ('triangle', 'Triangle trian;'),
+                              ('circle', 'struct Circle *circ;')]:
+            dependency = 'aliases' if name == 'rectangle' else name
+            extensions.append(self.source('ext/'+name+'.h',
+                '#ifndef EXT_'+name+'\n#define EXT_'+name+'\n#include "../inc/figure.h"\n'
+                '#include "../types/'+dependency+'.h"\nstruct Figure + { '+payload+' };\n#endif\n'))
+        main = self.source('main.c', '''#include "inc/figure.h"
+#include "ext/rectangle.h"
+#include "ext/triangle.h"
+#include "ext/circle.h"
+int value<Figure *f>(void);
+int main(void) {
+  Figure.rect r; r.rect.x=7; r.rect.y=4;
+  Figure.trian t; t.trian.a=3;
+  struct Circle circle; circle.r=5;
+  Figure.circ c; c.circ=&circle;
+  return value<&r>()!=11 || t.trian.a!=3 || c.circ->r!=5;
+}
+''')
+        handler = self.source('handler.c', '''#include "ext/rectangle.h"
+int value<Figure *f>(void) { return -1; }
+int value<Figure.rect *f>(void) { return f->rect.x+f->rect.y; }
+''')
+        files = [main, handler, family, *extensions, rectangle, aliases, triangle, circle, unrelated]
+        before = {p: p.read_bytes() for p in files}
+        original = self.root/'original-program'
+        run(options.compiler, main, handler, '-o', original)
+        run(original)
+        self.prepare(*files)
+        generated = (self.output/'inc/ppc-const-Figure.pph').read_text()
+        for name in ('aliases', 'triangle', 'circle'):
+            self.assertIn('#include "../types/'+name+'.h"', generated)
+        self.assertNotIn('unrelated.h', generated)
+        self.assertNotIn('ext/', generated)
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+            if path != family and path not in extensions:
+                self.assertEqual(data, (self.output/path.relative_to(self.root)).read_bytes())
+        executable = self.root/'with-type-headers'
+        run(options.compiler, self.output/'main.c', self.output/'handler.c', '-o', executable)
+        run(executable)
+
     def test_unlisted_headers_are_not_discovered(self):
         self.source('types.pph', 'struct Missing {} case { int first; };\n')
         source = self.source('main.ppc', '#include "types.pph"\nstruct Missing + { int second; };\n')

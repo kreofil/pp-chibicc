@@ -11,20 +11,30 @@ specialization fragments are kept verbatim, declarations in copied files are
 commented, aliases restored and one ppc-const-Name.pph header emitted per type.
 Const union results omit sizeof, including normalization of already const sized
 unions. Already const unsized forms are retained; open unsized input is deferred.
+The script indexes spelled record/typedef names in explicitly selected .h/.pph
+files. Generated const headers include the matching payload-type headers before
+the generalization, with relative paths, preserving types formerly visible only
+after including an extension header. Anonymous-record typedefs, simple aliases
+and pointer payloads are covered; unrelated headers are not added. This fixes
+the adapter pattern where figure.h precedes rectangle.h/triangle.h/circle.h.
+Payload headers must be self-contained and independent of the family being
+defined; source-local payload types must be put in an explicitly selected header.
 The script invokes no compiler/preprocessor and performs no C type/expression
-analysis. It does not follow or rewrite existing includes, copy unlisted files,
+resolution. It does not follow or rewrite existing includes, copy unlisted files,
 emit JSON/.i/maps or generate build systems. The programmer selects one complete
-configuration and supplies dependency visibility/build settings. Conditional
+configuration and supplies build settings. Conditional
 PPC declarations outside ordinary include guards require explicit resolution.
 Destination directories must be new or empty, so original/previous files stay
 protected without ownership manifests or hashes.
 
 examples/ppc-const demonstrates a text selection and handwritten CMake combining
 copied PPC units with an original plain-C source and unselected helper header.
-Nine integration scenarios cover all four forms, aliases, raw complex fields,
+Ten integration scenarios cover all four forms, aliases, raw complex fields,
 trailing enum commas, comments/literals, CRLF, path/list resolution, unchanged
 includes/originals, unlisted headers, output protection, native/LLVM O0/O2/closed
-builds and installation. test-ppc-const joins test-all and LLVM CI.
+builds and installation. A separate-unit regression verifies automatic imports
+of named/anonymous payload records, aliases and pointer types when extension
+headers include the family first. test-ppc-const joins test-all and LLVM CI.
 
 The previous implementation is preserved unchanged in tools/ppc-const-old with
 its JSON project format, preprocessor/type graph/evaluator and ownership checks.
