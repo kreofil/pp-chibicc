@@ -63,7 +63,7 @@ add_custom_command(TARGET ppchibicc_stage1 POST_BUILD
 )
 
 install(TARGETS ppchibicc_stage1 RUNTIME DESTINATION bin)
-install(PROGRAMS tools/ppc-const DESTINATION bin)
+install(PROGRAMS tools/ppc-const tools/ppc-const-old DESTINATION bin)
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/include/" DESTINATION include)
 install(FILES cmake/ppc-static-dispatch.py cmake/ppc-dispatch-report.py cmake/PpchibiccClosedProgram.cmake
   DESTINATION share/ppchibicc)
@@ -315,13 +315,21 @@ if(Python3_Interpreter_FOUND)
             --cmake "${CMAKE_COMMAND}" --build-dir "${CMAKE_BINARY_DIR}"
     DEPENDS ppchibicc_stage1
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    COMMENT "Checking PPC source analysis and prepared projects"
+    COMMENT "Checking explicit-file PPC const transformations"
     USES_TERMINAL VERBATIM)
   add_dependencies(test-all test-ppc-const)
   # Compatibility for commands documented before the utility rename.
   add_custom_target(test-ppc-source-close DEPENDS test-ppc-const)
   add_test(NAME ppc-const
     COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target test-ppc-const)
+  add_custom_target(test-ppc-const-old
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/cmake/test-ppc-const-old.py"
+            --source-dir "${CMAKE_SOURCE_DIR}" --compiler "$<TARGET_FILE:ppchibicc_stage1>"
+            --cmake "${CMAKE_COMMAND}" --build-dir "${CMAKE_BINARY_DIR}"
+    DEPENDS ppchibicc_stage1
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    COMMENT "Checking the archived PPC source utility"
+    USES_TERMINAL VERBATIM)
 endif()
 
 function(add_llvm_target target script compiler dependency output_name description)

@@ -1,0 +1,4 @@
+# Only these files are copied and inspected.
+original/include/figures.pph
+original/src/main.ppc
+original/src/extra.ppc

@@ -22,32 +22,17 @@ including optimized code, arrays, records and polymorphic handlers.
 
 ## Building the compiler
 
-The independent [PPC source closure utility](docs/ppc-const-ru.md)
-accepts source lists or a JSON project and reports closure candidates for
-enum/case/nullptr and unions with explicit sizeof storage.
-With `--prepare` it generates and validates a separate project with closed type
-headers, commented original declarations, source maps and CMake/Make builds.
-Original files and translation-unit boundaries are preserved.
-The [nullptr example](examples/source-close/nullptr) collects pointer
-specializations from separate units into a const generalization and preserves
-arrays, assignments and polymorphic calls in the copied project.
-The [union-storage example](examples/source-close/union-storage) emits a const
-union without sizeof, letting the compiler choose its size/alignment from the
-collected alternatives. Rebuild all modules using the compact layout.
-Ordinary C records and typedef dependencies are checked across units before
-closing types; see the [named-type example](examples/source-close/named-types).
-[Fixed arrays](examples/source-close/fixed-arrays) support literal and
-[enumerator bounds](examples/source-close/enum-arrays) and
-[integer expressions](examples/source-close/expression-arrays), with C arithmetic
-and compiler-checked extents during preparation. The
-[conditional-bound example](examples/source-close/conditional-arrays) uses ?:
-in enum initializers, typedefs and specialization fields.
-[Built-in integer casts](examples/source-close/integer-casts) preserve C integer
-promotions, boolean normalization and target widths during source preparation.
-[Recursive C records](examples/source-close/recursive-types) support pointer
-links with finite object layouts and cross-unit dependency checks.
-[C enumerations](examples/source-close/c-enums) include checked enumerator values
-and dependencies on earlier enumerations.
+The compact [ppc-const source transformer](docs/ppc-const-ru.md) copies only
+explicitly listed implementation/header files into a separate directory and
+collects PPC specializations into const headers. Lists use one path per line.
+The original project, include directives and specialization text are preserved;
+no preprocessor, type evaluator, JSON reports or generated build files are used.
+Relative directories and short header names are retained. Const unions omit
+sizeof so the compiler chooses their compact size/alignment.
+The [small example](examples/ppc-const) supplies a CMake build combining copied
+PPC units with an unmodified C source/header from the original project.
+The previous full implementation is preserved as [ppc-const-old](docs/ppc-const-old-ru.md)
+with its optional test-ppc-const-old target.
 
 The project uses an out-of-source CMake build. Compiler sources stay in `src`,
 intermediate results are written to `build`, and the successful user-facing

@@ -3,186 +3,35 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
-The independent tools/ppc-const analyzer accepts explicit .c/.ppc units or
-a ppchibicc.source-project.v1 JSON description with per-unit working directories
-and compiler arguments. It uses existing -E/-M preprocessing, keeps translation
-units separate, indexes enum/case/nullptr/union definitions and extensions, and reports source
-origins, candidate/closed/blocked states and proposed coordinates. Macro/ambiguous
-origins and unsupported C type dependencies remain blocked. Reports, per-unit .i
-snapshots and a source map are emitted atomically; input sources/build files
-are not rewritten. Optional --prepare generates a flat, separate project for
-supported enum/case/nullptr and explicitly sized union declarations: guarded const headers at the original
-definition sites, preserved typedefs, commented moved definitions/extensions,
-per-unit copied dependencies/flags, a reusable JSON manifest and CMake/Make
-builds. Whole preprocessed token comparison and per-unit native compilation
-validate the transformation before publication. Unresolved/opaque views, complex
-types, custom line directives, inline assembly and file/time-sensitive macros
-remain rejected. The existing --closed-program pass can build static handler
-tables from prepared sources; the separate static-state branch is not reused.
-116 integration tests cover analysis, preparation, separate native/LLVM linking,
-build systems and input preservation. PPC registration ABI is unchanged.
+The compact tools/ppc-const transformer reads only explicitly listed files:
+command-line paths or a UTF-8 list with one path per line. It creates a separate
+copy of that selection, retaining the relative directory tree. Global named
+PPC definitions/extensions are collected with lexical delimiter matching;
+specialization fragments are kept verbatim, declarations in copied files are
+commented, aliases restored and one ppc-const-Name.pph header emitted per type.
+Const union results omit sizeof, including normalization of already const sized
+unions. Already const unsized forms are retained; open unsized input is deferred.
+The script invokes no compiler/preprocessor and performs no C type/expression
+analysis. It does not follow or rewrite existing includes, copy unlisted files,
+emit JSON/.i/maps or generate build systems. The programmer selects one complete
+configuration and supplies dependency visibility/build settings. Conditional
+PPC declarations outside ordinary include guards require explicit resolution.
+Destination directories must be new or empty, so original/previous files stay
+protected without ownership manifests or hashes.
 
-Source closure now supports ordinary C records and one-name typedef chains in
-common fields and case payloads, including qualified/pointer aliases and named
-or typedef-anonymous structs/unions with simple fields. A per-unit C type graph
-checks original bindings and availability before every closed-definition site;
-transitive preprocessed fingerprints must agree across modules. Dependencies
-and per-view hashes/coordinates are included in reports. C definitions are
-not relocated. Late/unavailable types, differing dependencies, by-value cycles,
-incomplete/PPC dependencies, unsupported enum initializers and complex
-field/declarator/attribute forms remain blocked. A named-types multi-file example
-and native/LLVM O0/O2/closed tests exercise nested records, aliases, common/zero
-payloads, input preservation and unavailable/conflicting dependencies. Compiler
-sources and the PPC ABI are unchanged by this type-graph addition.
+examples/ppc-const demonstrates a text selection and handwritten CMake combining
+copied PPC units with an original plain-C source and unselected helper header.
+Nine integration scenarios cover all four forms, aliases, raw complex fields,
+trailing enum commas, comments/literals, CRLF, path/list resolution, unchanged
+includes/originals, unlisted headers, output protection, native/LLVM O0/O2/closed
+builds and installation. test-ppc-const joins test-all and LLVM CI.
 
-Source closure accepts fixed arrays in common/case fields, ordinary C records
-and simple typedef chains, including multiple dimensions, arrays of records and
-pointers, and typed zero payloads. Bounds use integer literals or earlier
-supported integer constant expressions, with a positive
-result within the compiler's positive int
-dimension/product range. Preprocessed macro bounds work in ordinary C types;
-unsupported-expression/variable-dependent/incomplete/zero/VLA bounds and complex declarators
-remain blocked. Reports include direct array_bounds, C-node arrays and per-unit
-sizeof conditions. Before publication, temporary native compilation checks each
-dimension with sizeof-array/sizeof-element, including borrowed specializations;
-false conditions create duplicate switch labels. This catches byte-size overflow
-without executing user code. Probe sources
-use preprocessed copies without replaying forced headers/macros. The fixed-arrays
-multi-file example runs natively, in LLVM O0/O2 and closed mode; tests cover
-isolation, macro/view mismatches, overflow/output preservation and CMake/Make.
-No compiler source or PPC ABI changes are needed for this utility extension.
-
-Source closure supports recursive ordinary C records through pointer edges,
-including typedef/pointer-array chains, mutual recursion and finite mixed
-value/pointer cycles. Edge kinds are retained in the C type graph; removing
-pointer edges must leave an acyclic value-layout graph. Iterative strongly
-connected component analysis fingerprints each full recursive group together
-with its external dependencies, independent of traversal root/declaration order.
-Reports retain flat nodes with value_requires/pointer_requires and group hashes;
-recursive_groups lists member names once per group. All reachable types still
-need complete definitions before each PPC definition; opaque/late/PPC targets
-remain blocked. Tests cover tree traversal, mutual links, typed pointer aliases,
-by-value cycles even inside pointer-linked components, external-type mismatches,
-source isolation, reanalysis, a 1100-node pointer ring and LLVM O0/O2/closed mode.
-The recursive-types multi-file example and CMake/Make instructions are included.
-Compiler source and the PPC ABI remain unchanged by this utility addition.
-
-Source closure accepts ordinary C enums with named or typedef-anonymous types,
-their aliases, common/case fields and literal-sized arrays. Supported values use
-implicit numbering or supported integer expressions using earlier enumerators,
-within signed 32-bit int. Unsupported C expressions remain blocked. The graph includes enum
-types and enumerator-value nodes, tracking external and implicit dependencies
-through records and recursive components. Reports retain enum_values, per-view
-values and enum_value_checks. Temporary native probes verify values without
-executing user code or replaying forced headers/macros. The c-enums multi-file example runs natively, in
-LLVM O0/O2 and closed mode; checks include cross-unit value mismatches, int
-boundaries, late macros, isolation, forced headers and a 1100-enumerator chain.
-
-Native macro debug locations now use the invocation token's captured #line
-mapping rather than applying the current file delta to a macro definition line.
-Dynamic builtins retain an origin link; preprocessing snapshots invocation
-locations before expansion. Native gen_expr/gen_stmt share emit_loc, preserving
-token spelling/source pointers for diagnostics. This fixes negative .loc lines
-in prepared copies after line remapping; test/line.c covers object, nested,
-function-like and __LINE__ macros with decreasing line numbers. Runtime macro
-values and the PPC ABI are unchanged.
-
-Source closure resolves enumerator array bounds in PPC common/case fields,
-ordinary C records and typedef chains. Resolution uses the original declaration
-context; all borrowed bound constants must also be visible before every closure
-definition. Bounds keep their source spelling, with resolved array_bounds and
-array_references in reports. Constant dependencies join the type graph and are
-always value edges, including arrays of pointers, so changes propagate through
-aliases and recursive components across units. Existing sizeof and enumerator
-probes verify the final copies; macro interference at the new inclusion site
-fails whole-token comparison. New
-tests cover direct/typedef/multidimensional/named-zero forms, unary signs,
-cross-unit mismatches, late constants, forced headers, macro contexts, byte-size
-overflow, original-tree isolation and native/LLVM O0/O2/closed compilation. The
-enum-arrays multi-file example and CMake/Make instructions are included. This
-utility addition changes no compiler source or PPC ABI.
-
-Source closure evaluates a bounded LP64 integer-expression subset in array
-bounds and ordinary C enum initializers: parentheses, unary + - ~ !, arithmetic,
-shifts, bitwise operations, comparisons and short-circuit logical operations.
-Typed 32/64-bit signed/unsigned conversions, modular unsigned arithmetic and C
-division/remainder rules avoid Python arithmetic differences. Signed overflow,
-division by zero and invalid shifts are rejected; nesting is limited to 128.
-Every referenced enumerator remains a graph dependency, including unevaluated
-logical operands and expressions whose final value cancels the dependency.
-Unsupported casts, sizeof, comma expressions, calls and non-integer literals
-stay blocked. Existing native sizeof/enum probes independently verify results
-before publication, including a regression that injects a wrong computed bound.
-The expression-arrays example exercises separate native/LLVM O0/O2/closed builds
-and generated CMake/Make projects without changing input files or the PPC ABI.
-The compiler's is_const_expr now includes ND_MOD, already handled by constant
-evaluation, so remainder-based global/record array bounds stay fixed arrays.
-test/arith.c covers negative operands and a genuinely variable remainder bound.
-
-Source closure accepts right-associative integer conditional expressions (?:)
-in enum initializers and fixed array bounds. Only the selected arm is evaluated,
-while both arms determine the usual C result type and contribute enumerator
-dependencies. Unknown/unsupported/late names and cross-unit mismatches in unused
-arms remain blocked. GNU omitted-middle conditionals remain unsupported. Tests
-cover nesting/precedence, 32/64-bit signed/unsigned conversions, unevaluated
-arithmetic errors, selected errors, macro contexts, nesting diagnostics, graph
-dependencies and previous-output protection. The conditional-arrays multi-file
-example runs natively, through LLVM O0/O2/closed mode and generated CMake/Make.
-Compiler is_const_expr now respects logical short-circuiting, so nested
-conditional tests in unevaluated &&/|| operands are never evaluated while
-recognizing a fixed array bound. test/vla.c covers global/record constant
-arrays and a still-variable conditional bound. The PPC ABI is unchanged.
-
-Source closure supports explicit casts to built-in integer types: signed and
-unsigned char/short/int/long/long long, bool/_Bool, and const/volatile qualifiers.
-Narrowing follows the x86-64 target's modulo/two's-complement conversions;
-boolean conversion normalizes any nonzero integer to one. true/false constants
-are also accepted. Integer promotions precede unary arithmetic, binary usual
-conversions, shifts and conditional-arm conversions, so unsigned char/short
-operands still compute in signed int where required. Casts cannot hide earlier
-signed overflow. Referenced enumerators remain graph dependencies even when
-different inputs narrow to identical bounds. Typedef/enum cast targets, pointer/
-array/function/void/floating targets, _Atomic/restrict and attributes remain
-blocked. The integer-casts example and native/LLVM O0/O2/closed/CMake/Make tests
-cover values, promotions, spelling/qualifiers, graph propagation, macro contexts,
-dead arms, nesting limits, invalid types/arithmetic and output preservation.
-Native probes independently verify results. No compiler source or PPC ABI
-changes are needed for this utility addition.
-
-Source preparation now closes struct nullptr generalizations using the existing
-enum/case move-and-copy pipeline. Pointer specializations collected across
-translation units, including extensions through typedef aliases, are emitted in
-one guarded const header at original definition sites; old declarations remain
-comments and aliases retain their scope. Common fields, empty/open/closed types,
-implicit void specialization, pointer payloads and handler bodies keep their
-existing representation. Existing C-type visibility/dependency rules apply to
-common fields and pointees. The nullptr multi-file example exercises arrays,
-assignments, null values and polymorphic dispatch before/after transformation.
-Four integration tests cover source maps/comments and preservation, isolation,
-mixed forms/common fields/empty types, constant indices, unavailable extension
-types, CMake/Make, native/LLVM O0/O2 and the existing closed-handler pass. The
-constant-expression evaluator, compiler source and PPC ABI are unchanged.
-
-The utility is named ppc-const, installed as bin/ppc-const, with matching
-CMake/CTest/CI integration. test-ppc-source-close remains a compatibility target.
-JSON project/report schemas are unchanged; intact legacy .ppc-close-src.json
-output manifests are accepted and atomically migrated to .ppc-const.json.
-Edited/unknown output protection and the relocated installation regression remain.
-
-Source preparation closes unions by merging alternatives and emitting union
-{ ... } const without sizeof. Already const unions with explicit storage are
-normalized through the same move-and-copy pipeline; already unsized const unions
-are kept. The compiler infers size/alignment from the complete alternative set,
-so reserved storage and over-alignment may shrink. All affected modules must be
-rebuilt; prepared value layouts can differ from the original data ABI. Storage
-tokens remain in observations for provenance, but are absent from generated
-headers and need not agree between source views. preparation.normalized_unions
-reports the rewritten union types. Open unsized closure remains deferred.
-The union-storage example shrinks from size=48/align=16 to size=24/align=8 on
-x86-64 LP64 while preserving payloads, assignments and handler selection.
-Native/LLVM O0/O2/closed/CMake/Make tests cover the compact layout, existing const
-sized/unsized types, differing input storage forms, maps/isolation and output
-protection. The constant-expression evaluator and compiler source are unchanged.
+The previous implementation is preserved unchanged in tools/ppc-const-old with
+its JSON project format, preprocessor/type graph/evaluator and ownership checks.
+Its documentation and 116-test optional target are retained as
+ppc-const-old-ru.md and test-ppc-const-old. Both executables are installed.
+The compiler implementation and registration ABI are unchanged by this rewrite;
+const-union value layouts can shrink and require rebuilding affected modules.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies
