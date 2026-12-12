@@ -6,12 +6,12 @@ This snapshot starts a Procedural-Parametric C experiment on top of
 The independent tools/ppc-close-src analyzer accepts explicit .c/.ppc units or
 a ppchibicc.source-project.v1 JSON description with per-unit working directories
 and compiler arguments. It uses existing -E/-M preprocessing, keeps translation
-units separate, indexes enum/case/nullptr definitions and extensions, and reports source
+units separate, indexes enum/case/nullptr/union definitions and extensions, and reports source
 origins, candidate/closed/blocked states and proposed coordinates. Macro/ambiguous
 origins and unsupported C type dependencies remain blocked. Reports, per-unit .i
 snapshots and a source map are emitted atomically; input sources/build files
 are not rewritten. Optional --prepare generates a flat, separate project for
-supported enum/case/nullptr declarations: guarded const headers at the original
+supported enum/case/nullptr and explicitly sized union declarations: guarded const headers at the original
 definition sites, preserved typedefs, commented moved definitions/extensions,
 per-unit copied dependencies/flags, a reusable JSON manifest and CMake/Make
 builds. Whole preprocessed token comparison and per-unit native compilation
@@ -19,7 +19,7 @@ validate the transformation before publication. Unresolved/opaque views, complex
 types, custom line directives, inline assembly and file/time-sensitive macros
 remain rejected. The existing --closed-program pass can build static handler
 tables from prepared sources; the separate static-state branch is not reused.
-111 integration tests cover analysis, preparation, separate native/LLVM linking,
+115 integration tests cover analysis, preparation, separate native/LLVM linking,
 build systems and input preservation. PPC registration ABI is unchanged.
 
 Source closure now supports ordinary C records and one-name typedef chains in
@@ -162,6 +162,21 @@ Four integration tests cover source maps/comments and preservation, isolation,
 mixed forms/common fields/empty types, constant indices, unavailable extension
 types, CMake/Make, native/LLVM O0/O2 and the existing closed-handler pass. The
 constant-expression evaluator, compiler source and PPC ABI are unchanged.
+
+Source preparation closes struct union with explicit sizeof storage by merging
+specializations and retaining the original storage-token sequence before the
+combined body. sizeof(Type), sizeof(size) and sizeof(size, alignment), including
+nested sizeof/_Alignof and earlier enum expressions, are handled by the compiler
+in their existing context; no storage arithmetic or type-size evaluator is added
+to the utility. Observation storage tokens are reported and must match across
+definition views. Explicit reserved size/alignment remain in the const result.
+Open unsized unions stay blocked; already const unions are copied unchanged,
+including unsized ones in the supported declaration subset. The union-storage
+two-unit example and four integration scenarios exercise preserved layout,
+arrays/assignments/dispatch, alias extensions, source isolation/comments/maps,
+native/LLVM O0/O2/closed mode, CMake/Make, storage forms, already closed unions,
+conflicting storage spellings and output protection. Constant-expression
+evaluator code, compiler source and PPC ABI remain unchanged.
 
 Standard #line handling now isolates operand preprocessing from outer #if
 groups, allowing directives inside include guards. The requested number applies

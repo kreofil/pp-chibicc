@@ -20,7 +20,7 @@ REPORT_SCHEMA = 'ppchibicc.source-analysis.v1'
 MAP_SCHEMA = 'ppchibicc.source-map.v1'
 OWNER_SCHEMA = 'ppchibicc.source-analysis-output.v1'
 KINDS = {'case', 'enum', 'nullptr', 'union'}
-CLOSABLE_KINDS = {'case', 'enum', 'nullptr'}
+CLOSABLE_KINDS = {'case', 'enum', 'nullptr', 'union'}
 PRIMITIVES = {'void', 'bool', '_Bool', 'char', 'short', 'int', 'long',
               'signed', 'unsigned', 'float', 'double'}
 QUALIFIERS = {'const', 'volatile', 'restrict', '_Atomic'}
@@ -911,6 +911,7 @@ class Declaration:
     scope: str
     issues: list = field(default_factory=list)
     origin: object = None
+    storage: list = field(default_factory=list)  # Opaque PPC union sizeof(...) tokens.
 
 
 def scan(tokens, strict=True):
@@ -992,7 +993,8 @@ def scan(tokens, strict=True):
                 aliases.update({name: tag for name in names})
             result.append(Declaration(tag, kind, False, names, values[j+1:common_end],
                                       values[alt+1:alt_end], 'const' in values[alt_end+1:finish],
-                                      tokens[start:finish+1], scope, issues))
+                                      tokens[start:finish+1], scope, issues,
+                                      storage=values[k+1:alt] if kind == 'union' else []))
             consumed.update(range(i+1, finish+1))
         elif identifier(token.value) and values[i+1:i+3] == ['+', '{'] and i+2 in matching:
             end = matching[i+2]
@@ -1121,13 +1123,25 @@ def analyze(observations, type_indexes):
         defs, exts = group.pop('definitions'), group.pop('extensions')
         reasons, errors, locations, parsed_members = [], [], [], []
         if group['kind'] not in CLOSABLE_KINDS:
-            reasons.append('this stage supports enum, case and nullptr only')
+            reasons.append('unsupported generalization form')
+        supported_storage = True
+        if group['kind'] == 'union':
+            # An already const unsized definition is only copied, never closed.
+            if len({tuple(d.storage) for _, d in defs}) != 1:
+                reasons.append('union storage spellings differ; a shared closed definition cannot be selected')
+            for _, declaration in defs:
+                explicit = (declaration.storage[:2] == ['sizeof', '('] and
+                            declaration.storage[-1:] == [')'])
+                if not explicit and (declaration.storage or not declaration.closed):
+                    supported_storage = False
+            if not supported_storage:
+                reasons.append('closing an open union requires explicit sizeof(...) storage; unsized closure is deferred')
         if len({d.kind for _, d in defs}) != 1:
             errors.append('generalization forms disagree')
         if len({tuple(d.common) for _, d in defs}) != 1:
             reasons.append('common-field spellings differ; semantic compatibility is not established')
         default, alternatives, closed_views, unit_names, zero_views = None, {}, [], {}, []
-        complete = group['kind'] in CLOSABLE_KINDS
+        complete = group['kind'] in CLOSABLE_KINDS and supported_storage
         ordered = defs+exts
         # Unit order and token position reflect the supplied preprocessing view.
         unit_order = list(dict.fromkeys(unit for unit, _, _ in observations))
@@ -1180,7 +1194,7 @@ def analyze(observations, type_indexes):
                                   preprocessed_start=declaration.tokens[0].start,
                                   preprocessed_end=declaration.tokens[-1].end,
                                   aliases=declaration.aliases, common=declaration.common, common_members=common,
-                                  members=parsed,
+                                  members=parsed, storage=declaration.storage,
                                   tokens=[x.value for x in declaration.tokens]))
         if closed_views:
             if exts:
@@ -1245,7 +1259,8 @@ def closed_definition(group):
                    for x in group['proposed_indices'] if x['index'] or (True, x['name']) in items]
         body = '\n'.join('  '+('default ' if item['default'] else '')+' '.join(item['spelling'])+';'
                          for item in ordered)
-    return 'struct '+group['name']+' { '+common+' } '+group['kind']+' {\n'+body+'\n} const;'
+    storage = ' '+' '.join(definition['storage']) if definition['storage'] else ''
+    return 'struct '+group['name']+' { '+common+' } '+group['kind']+storage+' {\n'+body+'\n} const;'
 
 
 def include_directive(directive):
@@ -1455,7 +1470,7 @@ def prepare(compiler, target, output, units, files, groups, diagnostics, artifac
     blocked = [g['name'] for g in groups if g['status'] == 'blocked']
     if blocked or any(d['severity'] == 'error' for d in diagnostics):
         details = ['  '+g['name']+': '+'; '.join(g['reasons']) for g in groups if g['status'] == 'blocked']
-        raise AnalysisError('preparation requires resolved enum/case/nullptr declarations; review analysis: '+
+        raise AnalysisError('preparation requires resolved supported generalizations; review analysis: '+
                             ', '.join(blocked)+('\n'+'\n'.join(details) if details else ''))
     selected = [g for g in groups if g['status'] == 'candidate']
     canonical, headers = {}, {}
@@ -1654,7 +1669,7 @@ def main():
     parser.add_argument('--project', type=Path)
     parser.add_argument('--out', type=Path)
     parser.add_argument('--compiler')
-    parser.add_argument('--prepare', action='store_true', help='emit and validate a separate project for supported enum/case/nullptr types')
+    parser.add_argument('--prepare', action='store_true', help='emit and validate a separate project for supported enum/case/nullptr/union types')
     parser.add_argument('-I', dest='include', action='append', default=[])
     parser.add_argument('-D', dest='define', action='append', default=[])
     parser.add_argument('-U', dest='undefine', action='append', default=[])

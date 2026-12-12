@@ -154,6 +154,106 @@ int from_extra(void) {
                  for name in ('main.ppc', 'extra.ppc', 'types.pph')}
         return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
 
+    def prepare_union_fixture(self):
+        example = options.source_dir/'examples/source-close/union-storage'
+        paths = {name: self.source('union-storage/'+name, (example/name).read_text())
+                 for name in ('main.ppc', 'extra.ppc', 'types.pph')}
+        return [paths['main.ppc'], paths['extra.ppc']], paths['types.pph']
+
+    def test_prepare_sized_union_sources_moves_and_build_systems(self):
+        files, header = self.prepare_union_fixture()
+        before = {p: p.read_bytes() for p in [*files, header]}
+        original = self.root/'union-original'
+        run(options.compiler, *files, '-o', original)
+        self.assertEqual('union storage source closure OK\n', run(original).stdout)
+        self.analyze(*files, extra=['--prepare'])
+        report = self.report()
+        group = report['generalizations'][0]
+        self.assertEqual('union', group['kind'])
+        self.assertEqual(['void', 'rect', 'trian', 'number', 'empty'],
+                         [item['name'] for item in group['proposed_indices']])
+        definition = next(o for o in group['observations'] if not o['extension'])
+        self.assertEqual(['sizeof', '(', '4', '*', 'sizeof', '(', 'long', ')', ',', '16', ')'], definition['storage'])
+        generated = self.output/report['preparation']['type_headers']['Figure']
+        self.assertIn('union sizeof ( 4 * sizeof ( long ) , 16 ) {', generated.read_text())
+        self.assertIn('} const;', generated.read_text())
+        self.assertIn('Triangle trian;', generated.read_text())
+        self.assertEqual({'definition', 'extension'}, {m['kind'] for m in self.mapping()['preparation']['moves']})
+        for item in report['preparation']['files']:
+            if item['original'] == str(files[1]):
+                self.assertIn('//| FigureAlias +', (self.output/item['prepared_file']).read_text())
+        self.assertEqual('union storage source closure OK\n', run(self.compile_prepared()).stdout)
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        other = self.root/'union-reanalysis'
+        run(sys.executable, self.tool, '--project', self.output/'prepared-project.json', '--out', other)
+        self.assertEqual(1, json.loads((other/'report.json').read_text())['summary']['already-closed'])
+        (self.root/'union-storage').rename(self.root/'union-storage-hidden')
+        self.assertEqual('union storage source closure OK\n', run(self.compile_prepared('union-isolated')).stdout)
+        self.analyze(extra=['--project', options.source_dir/'examples/source-close/union-storage/project.json', '--prepare'])
+        build = self.root/'union-cmake'
+        run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler))
+        run(options.cmake, '--build', build)
+        self.assertEqual('union storage source closure OK\n', run(build/'source-close-union-storage-example').stdout)
+        run('make', '-C', self.output)
+        program = run('make', '-s', '-C', self.output, 'ppc-prepared-print-program').stdout.strip()
+        self.assertEqual('union storage source closure OK\n', run((self.output/program).resolve()).stdout)
+
+    def test_sized_union_storage_forms_and_existing_closed_unions(self):
+        for storage in ['sizeof(Storage)', 'sizeof(32)', 'sizeof(32, 8)',
+                        'sizeof(sizeof(Storage), _Alignof(Storage))', 'sizeof(CAPACITY, _Alignof(Storage))']:
+            with self.subTest(storage=storage):
+                source = self.source('union-storage-forms.ppc', '''typedef struct Storage { long words[4]; } Storage;
+enum { CAPACITY=sizeof(Storage) };
+typedef struct Meta { int marker; } Meta;
+typedef struct Value { Meta info; } union '''+storage+''' { long number; } Value;
+Value + { double real; long items[3]; void empty; };
+struct Unchanged {} union { char byte; long wide; } const;
+struct Presized {} union sizeof(Storage) {} const;
+int printf(const char *, ...);
+int main(void) {
+ Value.number number={{7},11}; Value.real real={{3},2.5}; Value values[2]={number};
+ values[1]=real;
+ if (values[0].info.marker!=7 || values[1].info.marker!=3 ||
+     sizeof(Value)!=sizeof(Value.items) || get_spec_size(Value)!=5) return 1;
+ printf("%lu %lu\\n", sizeof(Value), _Alignof(Value)); return 0;
+}
+''')
+                original = self.root/'union-storage-original'
+                run(options.compiler, source, '-o', original)
+                expected = run(original).stdout
+                self.analyze(source, extra=['--prepare'])
+                self.assertEqual({'candidate': 1, 'already-closed': 2, 'blocked': 0}, self.report()['summary'])
+                group = next(g for g in self.report()['generalizations'] if g['name'] == 'Value')
+                self.assertIn('typedef Meta', group['type_dependencies']['roots'])
+                self.assertEqual(['Value'], self.report()['preparation']['closed_types'])
+                copied = self.output/self.report()['preparation']['units'][0]['file']
+                self.assertIn('struct Unchanged {} union { char byte; long wide; } const;', copied.read_text())
+                self.assertEqual(expected, run(self.compile_prepared()).stdout)
+
+    def test_union_storage_conflicts_and_unsized_closure_preserve_output(self):
+        good = self.source('union-good.ppc', 'struct Good {} union sizeof(32,8) { long item; };\n')
+        self.analyze(good, extra=['--prepare'])
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        unsized = self.source('union-unsized.ppc', 'struct Open {} union { int item; };\n')
+        result = self.analyze(unsized, extra=['--prepare'], expected=2)
+        self.assertIn('unsized closure is deferred', result.stderr)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+        self.source('union-views.pph', '''typedef struct Storage { long words[4]; } Storage;
+#if TYPE_STORAGE
+struct Variant {} union sizeof(Storage) { long item; };
+#else
+struct Variant {} union sizeof(32,8) { long item; };
+#endif
+''')
+        self.source('left.ppc', '#include "union-views.pph"\nint main(void){return 0;}\n')
+        self.source('right.ppc', '#include "union-views.pph"\n')
+        project = self.source('union-views.json', json.dumps(dict(schema='ppchibicc.source-project.v1', units=[
+            dict(file='left.ppc', arguments=['-DTYPE_STORAGE=1']), dict(file='right.ppc', arguments=['-DTYPE_STORAGE=0'])])))
+        result = self.analyze(extra=['--project', project, '--prepare'], expected=2)
+        self.assertIn('union storage spellings differ', result.stderr)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.output.iterdir()})
+
     def test_prepare_nullptr_sources_moves_and_build_systems(self):
         files, header = self.prepare_pointer_fixture()
         before = {p: p.read_bytes() for p in [*files, header]}
@@ -1639,6 +1739,25 @@ int main(void) {
         run(options.cmake, '--build', build, env=env)
         self.assertEqual('nullptr source closure OK\n', run(build/'program').stdout)
 
+    def test_prepare_sized_union_with_llvm_and_static_tables(self):
+        env = self.llvm_environment()
+        files, _ = self.prepare_union_fixture()
+        self.analyze(*files, extra=['--prepare'])
+        for mode, flags in [('O0', ['--backend=llvm', '-O0']), ('O2', ['--backend=llvm', '-O2']),
+                            ('closed', ['--closed-program', '-O2'])]:
+            with self.subTest(mode=mode):
+                exe = self.compile_prepared('union-'+mode, flags, env)
+                self.assertEqual('union storage source closure OK\n', run(exe).stdout)
+                if mode == 'closed':
+                    report = json.loads(Path(str(exe)+'.closed.json').read_text())
+                    self.assertEqual(['value'], report['selected_families'])
+                    self.assertTrue(report['optimization_applied'])
+        build = self.root/'union-closed-cmake'
+        run(options.cmake, '-S', self.output, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler),
+            '-DPPC_PREPARED_CLOSED=ON', env=env)
+        run(options.cmake, '--build', build, env=env)
+        self.assertEqual('union storage source closure OK\n', run(build/'program').stdout)
+
     def test_prepare_static_tables_with_existing_llvm_pass(self):
         env = self.llvm_environment()
         files, _ = self.prepare_fixture()
@@ -1831,8 +1950,8 @@ void function(void) { struct Local {} enum { one }; }
         self.analyze(source)
         groups = self.report()['generalizations']
         self.assertEqual({'Named', 'Array', 'Sized', 'OpenUnion', 'Local'}, {g['name'] for g in groups})
-        self.assertTrue(all(g['status'] == 'candidate' for g in groups if g['name'] in {'Named', 'Array'}))
-        self.assertTrue(all(g['status'] == 'blocked' for g in groups if g['name'] not in {'Named', 'Array'}))
+        self.assertTrue(all(g['status'] == 'candidate' for g in groups if g['name'] in {'Named', 'Array', 'Sized'}))
+        self.assertTrue(all(g['status'] == 'blocked' for g in groups if g['name'] not in {'Named', 'Array', 'Sized'}))
         self.assertIsNone(next(g for g in groups if g['name'] == 'OpenUnion')['proposed_indices'])
 
     def test_attributed_definition_is_never_silently_omitted(self):
