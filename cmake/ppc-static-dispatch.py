@@ -3,7 +3,8 @@
 
 Inputs must be raw ppchibicc LLVM translation units with v2 dispatch metadata.
 The explicit closed-program contract includes every user module; unresolved
-references are restricted to the supported C runtime and LLVM intrinsics.
+references are restricted to the supported C runtime, LLVM intrinsics and
+explicitly declared plain-C symbols without PPC registrations.
 """
 from __future__ import annotations
 
@@ -31,8 +32,7 @@ FUNCTION = re.compile(r'^define ([^\n]+) \{\n(.*?)^\}\n', re.M | re.S)
 ENTRY = re.compile(r'\{ i32, ptr, ptr \} \{ i32 (\d+), ptr ('+NAME+r'), ptr null \}')
 ROLES = {"allocate": ("ctors", 201), "release": ("dtors", 201),
          "handler": ("ctors", 301), "default": ("ctors", 301), "check": ("ctors", 351)}
-# A bounded first executable mode: application helpers must be supplied as IR.
-# Dynamic loading APIs and arbitrary native application libraries are excluded.
+# Known runtime APIs need no project-specific external C declaration.
 C_FUNCTIONS = set("""abort exit _Exit _exit atexit __assert_fail __errno_location
 malloc calloc realloc reallocarray free aligned_alloc posix_memalign
 memcpy memmove memset memcmp memchr strlen strnlen strcmp strncmp strcpy strncpy
@@ -43,6 +43,7 @@ puts putchar fputs fputc getchar fgets fgetc fwrite fread fflush fopen fclose
 fseek ftell rewind feof ferror clearerr perror remove rename qsort bsearch
 time clock clock_gettime gettimeofday rand srand read write close open lseek
 getenv setenv unsetenv isatty getpid sleep usleep nanosleep
+tcgetattr tcsetattr select system
 sqrt sqrtf sqrtl sin cos tan exp log pow fabs fabsf fabsl floor ceil fmod
 """.split())
 # glibc redirects ISO scanf declarations to these ABI names in <stdio.h>.
@@ -212,7 +213,18 @@ def audit_uses(text, tables, removed):
         raise ValueError("unaccounted global reference to dispatch state: " + line[:160])
 
 
-def check_externals(text):
+def c_interface(functions, data):
+    functions, data = set(functions), set(data)
+    for name in functions | data:
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', name) or name.startswith('__ppc_'):
+            raise ValueError('invalid or reserved external C symbol: '+name)
+    if functions & (data | C_DATA) or data & C_FUNCTIONS:
+        raise ValueError('external C function/data declarations conflict')
+    return functions, data
+
+
+def check_externals(text, c_functions=(), c_data=()):
+    c_functions, c_data = c_interface(c_functions, c_data)
     externals = []
     for line in text.splitlines():
         if line.startswith('declare '):
@@ -220,18 +232,24 @@ def check_externals(text):
             if not refs:
                 raise ValueError("unsupported external declaration")
             name = refs[0]
-            if name not in C_FUNCTIONS and not name.startswith('llvm.'):
-                raise ValueError("external function requires a user LLVM module: " + name)
+            if name in c_data:
+                raise ValueError('external C data declared as a function in LLVM: '+name)
+            if name not in C_FUNCTIONS | c_functions and not name.startswith('llvm.'):
+                raise ValueError("external function requires a user LLVM module: " + name+
+                                 "; or declare --closed-c-function="+name+
+                                 " for a plain-C function without PPC registrations")
             externals.append(name)
         elif re.match('^'+NAME+r' = (?:external|extern_weak) ', line):
             name = globals_in(line)[0]
-            if name not in C_DATA:
-                raise ValueError("external data requires a user LLVM module: " + name)
+            if name in c_functions:
+                raise ValueError('external C function declared as data in LLVM: '+name)
+            if name not in C_DATA | c_data:
+                raise ValueError("external data requires a user LLVM module or --closed-c-data="+name)
             externals.append(name)
     return sorted(set(externals))
 
 
-def transform(text, module_path, families, entry):
+def transform(text, module_path, families, entry, c_functions=(), c_data=()):
     chosen = {family["name"] for family in families}
     _, descriptors = dispatch.read_module(module_path)
     selected = [f for f in descriptors if f["name"] in chosen]
@@ -241,7 +259,7 @@ def transform(text, module_path, families, entry):
     fns = functions(text)
     if entry not in fns:
         raise ValueError("program entry definition is missing: " + entry)
-    externals = check_externals(text)
+    externals = check_externals(text, c_functions, c_data)
     targets = {cell["handlers"][0]["symbol"] for f in families for cell in f["cells"]}
     edits = []
     for name, fn in fns.items():
@@ -320,6 +338,8 @@ def main():
     parser.add_argument('--allow-empty', action='store_true', help='permit a complete program without eligible tables')
     parser.add_argument('--quiet', action='store_true')
     parser.add_argument('--family', action='append', default=[], help='require transformation of this family')
+    parser.add_argument('--c-function', action='append', default=[], help='declare a plain-C external function without PPC registrations')
+    parser.add_argument('--c-data', action='append', default=[], help='declare plain-C external data without PPC registrations')
     parser.add_argument('--entry', default='main')
     parser.add_argument('-o', '--output', required=True, type=Path)
     parser.add_argument('--report', type=Path)
@@ -331,6 +351,7 @@ def main():
     try:
         if not args.closed_program:
             raise ValueError('--closed-program must explicitly declare the complete user module set')
+        c_functions, c_data = c_interface(args.c_function, args.c_data)
         if args.max_cells < 1:
             raise ValueError('--max-cells must be positive')
         report_path = args.report or Path(str(args.output)+'.json')
@@ -390,9 +411,13 @@ def main():
             families = [f for f in report['functions'] if f['name'] in chosen]
             if len(families) != len(chosen) or any(f['status'] != 'resolved' for f in families):
                 raise ValueError('linked registry no longer has a unique complete solution')
-            text, audit = transform(linked.read_text(), linked, families, args.entry)
+            text, audit = transform(linked.read_text(), linked, families, args.entry, c_functions, c_data)
+            audit['external_c_symbols'] = dict(
+                functions=sorted(c_functions & set(audit['external_runtime_symbols'])),
+                data=sorted(c_data & set(audit['external_runtime_symbols'])))
             manifest = dict(schema='ppchibicc.closed-program.v1', entry=args.entry,
                             target=TARGET, datalayout=LAYOUT, inputs=inputs,
+                            external_c=dict(functions=sorted(c_functions), data=sorted(c_data)),
                             selected_families=sorted(chosen))
             manifest_sha = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
             ident = 1+max(map(int, re.findall(r'^!(\d+) =', text, re.M)), default=-1)

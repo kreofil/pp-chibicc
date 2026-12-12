@@ -3,12 +3,29 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
+The independent POSIX terminal/plain-C interface support is also available in
+this branch, without the experimental static-state/open-registry pipeline.
+Known runtime APIs now include tcgetattr, tcsetattr, select and system. Other
+ordinary C functions/data can be declared explicitly with repeatable link-stage
+--closed-c-function=NAME / --closed-c-data=NAME, or CMake C_FUNCTIONS / C_DATA
+on the final executable. Such declarations assert absence of PPC registration;
+they do not define symbols or add native libraries. This branch still accepts
+the system C runtime and -lm, not arbitrary native objects/archive inputs.
+The helper accepts --c-function/--c-data and records both declared external_c
+and actually referenced audit.external_c_symbols in the manifest/hash. Invalid,
+reserved __ppc_ names and function/data conflicts are rejected; table escape
+auditing remains active even for explicitly declared calls. Tests exercise a
+PTY terminal with restoration, libc getppid/optind declarations, CMake and errors.
+The reported snake builds both directly (open tables retained) and after
+ppc-const (three static families), with a q-exit/terminal-restoration smoke check.
+
 Closed-program external-runtime auditing now accepts the narrow scanf family:
 scanf/fscanf/sscanf and vscanf/vfscanf/vsscanf, including glibc __isoc99_ and
 __isoc23_ ABI spellings selected by system headers. Names remain unchanged in
 IR, so the system C library retains the selected format semantics. Unknown
-application symbols, including lookalike __isoc99_/__isoc23_ names, still require
-a supplied LLVM module. Dispatch-table access/escape checks are unchanged.
+application symbols, including lookalike __isoc99_/__isoc23_ names, require a
+supplied LLVM module or an explicit plain-C declaration as described above.
+Dispatch-table access/escape checks are unchanged.
 Regression coverage reads stdin, a file and strings through all six functions
 and va_list wrappers, checks EOF, compares native and closed O0/O2 execution,
 and verifies that closed PPC dispatch remains eligible. The reported adapter

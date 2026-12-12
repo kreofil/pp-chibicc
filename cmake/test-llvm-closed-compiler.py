@@ -5,9 +5,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pty
 import shutil
 import subprocess
 import sys
+import termios
 import time
 import unittest
 
@@ -185,6 +187,78 @@ int main(void) { Open.a x; return choose<&x>() != 17; }
             symbols = report['audit']['external_runtime_symbols']
             for name in ('scanf', 'fscanf', 'sscanf', 'vscanf', 'vfscanf', 'vsscanf'):
                 self.assertTrue(any(prefix+name in symbols for prefix in ('', '__isoc99_', '__isoc23_')), name)
+
+    def test_explicit_c_runtime_and_cmake(self):
+        source = self.root/'test/llvm/support/closed-c-runtime.c'
+        interface = ['--closed-c-function=getppid', '--closed-c-data=optind']
+        for level in ('0', '2'):
+            exe = self.out/('explicit-C-O'+level+'.exe')
+            run(options.compiler, '--closed-program', '-O'+level, source, *interface, '-o', exe)
+            self.assertEqual('closed C runtime OK\n', run(exe).stdout)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(['runtime_value'], report['selected_families'])
+            self.assertEqual(dict(functions=['getppid'], data=['optind']), report['external_c'])
+            self.assertEqual(report['external_c'], report['audit']['external_c_symbols'])
+        folder = self.out/'explicit C cmake'
+        folder.mkdir(exist_ok=True)
+        (folder/'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.16)
+project(explicit_c LANGUAGES C)
+include("'''+str(self.root/'cmake/PpchibiccClosedProgram.cmake')+'''")
+add_executable(program "'''+str(source)+'''")
+ppchibicc_enable_closed_program(program OPTIMIZATION 2 C_FUNCTIONS getppid C_DATA optind)
+''')
+        build = folder/'build'
+        run(options.cmake, '-S', folder, '-B', build, '-DCMAKE_C_COMPILER='+str(options.compiler))
+        run(options.cmake, '--build', build)
+        self.assertEqual('closed C runtime OK\n', run(build/'program').stdout)
+
+    def test_explicit_c_runtime_invalid_declarations(self):
+        source = self.root/'test/llvm/support/closed-c-runtime.c'
+        interface = ['--closed-c-function=getppid', '--closed-c-data=optind']
+        cases = [([interface[0]], '--closed-c-data=optind'),
+                 ([interface[1]], '--closed-c-function=getppid'),
+                 (interface+['--closed-c-data=getppid'], 'declarations conflict'),
+                 (['--closed-c-function=optind', interface[0]], 'declared as data'),
+                 (['--closed-c-data=getppid', interface[1]], 'declared as a function'),
+                 (['--closed-c-function=__ppc_hidden'], 'reserved'),
+                 (['--closed-c-data=not-a-C-name'], 'invalid'),
+                 (['--closed-c-function='], 'empty'), (['--closed-c-data='], 'empty')]
+        for flags, expected in cases:
+            result = run(options.compiler, '--closed-program', source, *flags,
+                         '-o', self.out/'invalid-C.exe', failure=True)
+            self.assertIn(expected, result.stderr)
+        for flags in ([], ['--closed-program', '-c'], ['--closed-program', '-E'], ['--closed-program', '-M']):
+            result = run(options.compiler, *flags, *interface, source, failure=True)
+            self.assertIn('--closed-c-function', result.stderr)
+
+    def test_posix_terminal_runtime_with_static_tables(self):
+        for level in ('0', '2'):
+            exe = self.out/('posix-terminal-O'+level+'.exe')
+            run(options.compiler, '--closed-program', '-O'+level,
+                self.root/'test/ppc-posix-runtime/terminal.c', '-o', exe)
+            report = json.loads(Path(str(exe)+'.closed.json').read_text())
+            self.assertEqual(['terminal_check'], report['selected_families'])
+            self.assertTrue({'tcgetattr', 'tcsetattr', 'select', 'system'} <=
+                            set(report['audit']['external_runtime_symbols']))
+            master, slave = pty.openpty()
+            process = None
+            try:
+                original = termios.tcgetattr(slave)
+                process = subprocess.Popen([str(exe)], env=ENV, stdin=slave,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                os.write(master, b'q')
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual(0, process.returncode, stdout+stderr)
+                self.assertEqual('POSIX terminal runtime OK\n', stdout)
+                self.assertEqual('', stderr)
+                self.assertEqual(original, termios.tcgetattr(slave))
+            finally:
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.communicate()
+                os.close(master)
+                os.close(slave)
+
 
     def test_dynamic_stack_storage(self):
         for name, expected in (('vla-storage', 'VLA storage OK\n'),

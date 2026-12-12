@@ -166,6 +166,15 @@ class StaticDispatchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'external function requires a user LLVM module: '+name):
                 self.reader.check_externals('declare i32 @'+name+'(ptr)')
 
+    def test_explicit_c_interface(self):
+        text = 'declare i32 @custom_call()\n@custom_data = external global i32\n'
+        self.assertEqual(['custom_call', 'custom_data'],
+                         self.reader.check_externals(text, ['custom_call'], ['custom_data']))
+        for functions, data in [(['__ppc_reserved'], []), (['bad-name'], []),
+                                (['custom'], ['custom']), (['stdout'], []), ([], ['tcgetattr'])]:
+            with self.assertRaises(ValueError):
+                self.reader.c_interface(functions, data)
+
     def test_table_writes_and_address_escapes(self):
         prefix = 'extern void **__ppc_registry_combine_table;\n'
         bodies = ['void touch(void){__ppc_registry_combine_table=0;}',
@@ -176,6 +185,10 @@ class StaticDispatchTests(unittest.TestCase):
         for i, body in enumerate(bodies):
             extra = self.compile_text('escape-'+str(i), prefix+body+'\n')
             self.freeze(self.base+[extra], 'escape-blocked-'+str(i), expected=2)
+        extra = self.compile_text('escape-C-interface', prefix+
+            'void custom_sink(void*); void touch(void){custom_sink(__ppc_registry_combine_table);}\n')
+        self.freeze(self.base+[extra], 'escape-C-interface-blocked', expected=2,
+                    extra=('--c-function=custom_sink',))
 
     def test_runtime_metadata_and_priorities_are_checked(self):
         original = self.base[1].read_text()
