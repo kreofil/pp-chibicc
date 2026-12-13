@@ -23,6 +23,8 @@ static bool opt_S;
 static bool opt_emit_llvm;
 static bool opt_closed_program;
 static StringArray opt_closed_families;
+static StringArray opt_closed_c_functions;
+static StringArray opt_closed_c_data;
 static char *opt_closed_report;
 static Backend opt_backend;
 static bool opt_backend_explicit;
@@ -57,6 +59,7 @@ static void usage(int status) {
   fprintf(stderr, "  --closed-program  build a complete LLVM program; -c stores raw IR objects\n");
   fprintf(stderr, "  --closed-family=NAME  require a resolved closed family (repeatable)\n");
   fprintf(stderr, "  --closed-report=PATH  final closure manifest (default: OUTPUT.closed.json)\n");
+  fprintf(stderr, "  --closed-c-function=NAME / --closed-c-data=NAME  declare a plain-C external symbol\n");
   fprintf(stderr, "  -O0/-O1/-O2/-O3/-Os/-Oz  LLVM optimization level (default: -O0)\n");
   fprintf(stderr, "  PPCHIBICC_LLVM_OPT / PPCHIBICC_LLVM_LLC override tool paths\n");
   fprintf(stderr, "  .c/.ppc are source files; .h/.pph are headers (-E/-M, or explicit -x c)\n");
@@ -200,6 +203,16 @@ static void parse_args(int argc, char **argv) {
     if (!strncmp(argv[i], "--closed-report=", 16)) {
       opt_closed_report = argv[i] + 16;
       if (!*opt_closed_report) error("empty --closed-report");
+      continue;
+    }
+    if (!strncmp(argv[i], "--closed-c-function=", 20)) {
+      if (!argv[i][20]) error("empty --closed-c-function");
+      strarray_push(&opt_closed_c_functions, argv[i] + 20);
+      continue;
+    }
+    if (!strncmp(argv[i], "--closed-c-data=", 16)) {
+      if (!argv[i][16]) error("empty --closed-c-data");
+      strarray_push(&opt_closed_c_data, argv[i] + 16);
       continue;
     }
 
@@ -422,6 +435,8 @@ static void parse_args(int argc, char **argv) {
     error("no input files");
 
   if (opt_closed_program) {
+    if ((opt_closed_c_functions.len || opt_closed_c_data.len) && (opt_c || opt_E || opt_M))
+      error("--closed-c-function and --closed-c-data are link-stage options");
     if (opt_backend_explicit && opt_backend != BACKEND_LLVM)
       error("--closed-program requires the LLVM backend");
     if (opt_shared)
@@ -429,6 +444,8 @@ static void parse_args(int argc, char **argv) {
     if (opt_c && (opt_closed_families.len || opt_closed_report))
       error("--closed-family and --closed-report are link-stage options");
     opt_backend = BACKEND_LLVM;
+  } else if (opt_closed_c_functions.len || opt_closed_c_data.len) {
+    error("--closed-c-function and --closed-c-data require --closed-program");
   } else if (opt_closed_families.len || opt_closed_report) {
     error("--closed-family and --closed-report require --closed-program");
   }
@@ -1015,6 +1032,10 @@ static void build_closed_program(int argc, char **argv) {
     strarray_push(&command, "--family");
     strarray_push(&command, opt_closed_families.data[i]);
   }
+  for (int i = 0; i < opt_closed_c_functions.len; i++)
+    strarray_push(&command, format("--c-function=%s", opt_closed_c_functions.data[i]));
+  for (int i = 0; i < opt_closed_c_data.len; i++)
+    strarray_push(&command, format("--c-data=%s", opt_closed_c_data.data[i]));
   for (int i = 0; i < modules.len; i++) strarray_push(&command, modules.data[i]);
   strarray_push(&command, NULL);
   run_subprocess(command.data);

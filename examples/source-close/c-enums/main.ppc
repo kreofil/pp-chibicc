@@ -1,0 +1,11 @@
+#include "types.pph"
+int puts(const char *);
+
+int main(void) {
+  Value.kind value;
+  value.status = STATUS_OK;
+  value.kind = TOKEN_INTEGER_ALIAS;
+  if (code<&value>() != 10 || from_extra() != 51 || get_spec_size(Value) != 6) return 1;
+  puts("C enums OK");
+  return 0;
+}

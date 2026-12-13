@@ -1,0 +1,54 @@
+#include "types.pph"
+
+Data + { Matrix matrix; Block block; Point points[2]; int *pointers[2]; };
+int total<Data *value>(void) { return -1; }
+int total<Data.numbers *value>(void) {
+  int sum = value->label[0];
+  for (int row = 0; row < 2; row++)
+    for (int column = 0; column < 3; column++)
+      sum += value->numbers[row][column];
+  return sum;
+}
+int total<Data.matrix *value>(void) {
+  int sum = value->label[0];
+  for (int row = 0; row < 2; row++)
+    for (int column = 0; column < 3; column++)
+      sum += value->matrix[row][column];
+  return sum;
+}
+int total<Data.block *value>(void) {
+  return value->label[0] + value->block.name[0] + value->block.counts[0] +
+    value->block.counts[1] + value->block.points[0].x + value->block.points[1].x;
+}
+int total<Data.points *value>(void) {
+  return value->label[0] + value->points[0].x + value->points[1].x;
+}
+int total<Data.pointers *value>(void) {
+  return value->label[0] + *value->pointers[0] + *value->pointers[1];
+}
+
+int from_extra(void) {
+  Data.matrix matrix;
+  matrix.label[0] = 3;
+  int next = 1;
+  for (int row = 0; row < 2; row++)
+    for (int column = 0; column < 3; column++)
+      matrix.matrix[row][column] = next++;
+  Data.block block;
+  block.label[0] = 6;
+  block.block.name[0] = 5;
+  block.block.counts[0] = 1;
+  block.block.counts[1] = 2;
+  block.block.points[0].x = 3;
+  block.block.points[1].x = 4;
+  Data.points points;
+  points.label[0] = 9;
+  points.points[0].x = 7;
+  points.points[1].x = 8;
+  Data.pointers pointers;
+  int left = 10, right = 11;
+  pointers.label[0] = 12;
+  pointers.pointers[0] = &left;
+  pointers.pointers[1] = &right;
+  return total<&matrix>() + total<&block>() + total<&points>() + total<&pointers>();
+}

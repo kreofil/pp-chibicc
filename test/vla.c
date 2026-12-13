@@ -1,6 +1,12 @@
 #include "test.h"
 
+static char lazy_or_array[1 || (1/0 ? 2 : 3)];
+struct LazyRecord { char values[(0 && (1/0 ? 2 : 3))+1]; };
+
 int main() {
+  ASSERT(1, sizeof(lazy_or_array));
+  ASSERT(1, sizeof(struct LazyRecord));
+  ASSERT(3, ({ int n=2; char a[(0 || n) ? 3 : 4]; sizeof(a); }));
   ASSERT(20, ({ int n=5; int x[n]; sizeof(x); }));
   ASSERT((5+1)*(8*2)*4, ({ int m=5, n=8; int x[m+1][n*2]; sizeof(x); }));
 

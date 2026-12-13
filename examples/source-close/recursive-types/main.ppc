@@ -1,0 +1,14 @@
+#include "types.pph"
+int puts(const char *);
+
+int main(void) {
+  Node left = {2, {0, 0}}, right = {3, {0, 0}};
+  Value.tree value;
+  value.root = &left;
+  value.tree.value = 1;
+  value.tree.child[0] = &left;
+  value.tree.child[1] = &right;
+  if (measure<&value>() != 8 || from_extra() != 38 || get_spec_size(Value) != 5) return 1;
+  puts("recursive types OK");
+  return 0;
+}

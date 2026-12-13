@@ -3,6 +3,137 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
+The compact ppc-const transformer now breaks a selected payload header's cycle
+back to its family, including transitive literal relative includes. Ordinary
+record definitions and their needed typedefs move verbatim into the existing
+const header, after family forward declarations and before the closed family.
+Their old locations are commented and include the generated header. Existing
+includes and the original project remain unchanged, so decorator handlers still
+see Figure.decor when including only the decorator header, in either include
+order. No compiler/preprocessor, unselected-file discovery or extra payload
+headers are added. Macro-dependent payloads and payloads shared by several
+cyclic families still need an independent header. The 13-case const suite adds
+recursive dispatch, alias/forward typedefs, transitive includes and native,
+LLVM and closed-program execution. Both supplied decorator archives were
+rebuilt and compared with their reference output.
+
+Closed-program table freezing now resolves incomplete pointer views after
+llvm-link, without requiring a container or caller to include the full type.
+Supplementary ppchibicc.registry.v2 metadata distinguishes incomplete, complete
+closed and complete open axes and records ABI/table/count bindings. The v2
+standalone dispatch report remains conservative. An incomplete view is resolved
+only against matching full closed family descriptions; real open axes and
+legacy IR lacking bindings retain the runtime path. Resolved registrations and
+defaults join the same completeness/ambiguity checks before table freezing.
+Opaque allocation/fill/release/stub functions are audited, with only reads of
+corroborated count bindings allowed. Type service initialization is retained;
+this is independent of the experimental static-state/open-registry pipeline.
+audit.opaque_resolutions records the participating source/type views. Rebuild
+all program IR objects to provide new metadata. C ABI and native behavior are
+unchanged. Regressions cover pointer-only consumers, 2D multimethods, module
+order, opaque defaults, true-open/legacy exclusions, forged bindings/counter
+writes and CMake source preparation without inserted includes. The supplied
+01-start with its revised CMakeLists now freezes FigureIn and FigureOut while
+container.h and container-out.c remain unchanged.
+
+tools/ppc-const-cmake now prepares a separate relative-path CMake project once.
+It delegates explicit file/list/glob transformations to the unchanged compact
+ppc-const command, copies CMake files/data, and links unselected C sources and
+headers to the stable original (or copies all with --copy-rest). --root retains
+parent-relative sibling paths; the default root is --project. Existing CMake
+build caches, VCS and the destination/staging tree are omitted. --exclude can
+omit other unselected paths; directory symlinks require an explicit exclusion.
+Optional repeated --target names append existing closed-program configuration
+to the copied root CMakeLists, supporting executables and object libraries.
+The original CMake/source files remain untouched. No automatic transformation
+rerun, CMake parser, build-system import or additional metadata files are added.
+The separate seven-case test-ppc-const-cmake suite covers native/closed CMake/CTest,
+relative layouts, links/copies, source preservation after builds, nested output,
+installation/relocation and protected failures. It joins test-all and LLVM CI.
+
+The independent POSIX terminal/plain-C interface support is also available in
+this branch, without the experimental static-state/open-registry pipeline.
+Known runtime APIs now include tcgetattr, tcsetattr, select and system. Other
+ordinary C functions/data can be declared explicitly with repeatable link-stage
+--closed-c-function=NAME / --closed-c-data=NAME, or CMake C_FUNCTIONS / C_DATA
+on the final executable. Such declarations assert absence of PPC registration;
+they do not define symbols or add native libraries. This branch still accepts
+the system C runtime and -lm, not arbitrary native objects/archive inputs.
+The helper accepts --c-function/--c-data and records both declared external_c
+and actually referenced audit.external_c_symbols in the manifest/hash. Invalid,
+reserved __ppc_ names and function/data conflicts are rejected; table escape
+auditing remains active even for explicitly declared calls. Tests exercise a
+PTY terminal with restoration, libc getppid/optind declarations, CMake and errors.
+The reported snake builds both directly (open tables retained) and after
+ppc-const (three static families), with a q-exit/terminal-restoration smoke check.
+
+Closed-program external-runtime auditing now accepts the narrow scanf family:
+scanf/fscanf/sscanf and vscanf/vfscanf/vsscanf, including glibc __isoc99_ and
+__isoc23_ ABI spellings selected by system headers. Names remain unchanged in
+IR, so the system C library retains the selected format semantics. Unknown
+application symbols, including lookalike __isoc99_/__isoc23_ names, require a
+supplied LLVM module or an explicit plain-C declaration as described above.
+Dispatch-table access/escape checks are unchanged.
+Regression coverage reads stdin, a file and strings through all six functions
+and va_list wrappers, checks EOF, compares native and closed O0/O2 execution,
+and verifies that closed PPC dispatch remains eligible. The reported adapter
+also produces identical output with three static families at O0/O2.
+
+The compact tools/ppc-const transformer reads only explicitly listed files:
+command-line paths or a UTF-8 list with one path per line. Both also accept glob
+patterns (*, ?, character sets and recursive **), relative to the current
+directory or the list's own directory respectively. Matches are sorted per
+pattern, duplicates removed after expansion and directory matches ignored.
+An unmatched entry fails before output creation; exact existing filenames take
+precedence over glob interpretation. No implicit include discovery is added.
+It creates a separate copy of that selection, retaining the relative directory
+tree. Global named
+PPC definitions/extensions are collected with lexical delimiter matching;
+specialization fragments are kept verbatim, declarations in copied files are
+commented, aliases restored and one ppc-const-Name.pph header emitted per type.
+Const union results omit sizeof, including normalization of already const sized
+unions. Already const unsized forms are retained; open unsized input is deferred.
+The script indexes spelled record/typedef names in explicitly selected .h/.pph
+files. Generated const headers include the matching payload-type headers before
+the generalization, with relative paths, preserving types formerly visible only
+after including an extension header. Anonymous-record typedefs, simple aliases
+and pointer payloads are covered; unrelated headers are not added. This fixes
+the adapter pattern where figure.h precedes rectangle.h/triangle.h/circle.h.
+Payload headers must be self-contained except for the family-pointer cycle
+handled above; source-local payload types must be put in an explicitly selected header.
+The script invokes no compiler/preprocessor and performs no C type/expression
+resolution. It does not follow or rewrite existing includes, copy unlisted files,
+emit JSON/.i/maps or generate build systems. The programmer selects one complete
+configuration and supplies build settings. Conditional
+PPC declarations outside ordinary include guards require explicit resolution.
+Destination directories must be new or empty, so original/previous files stay
+protected without ownership manifests or hashes.
+
+examples/ppc-const demonstrates a text selection and handwritten CMake combining
+copied PPC units with an original plain-C source and unselected helper header.
+Thirteen integration scenarios cover all four forms, aliases, raw complex fields,
+trailing enum commas, comments/literals, CRLF, path/list resolution, unchanged
+includes/originals, unlisted headers, output protection, native/LLVM O0/O2/closed
+builds and installation. Glob checks cover literal CLI patterns, list-relative
+parents, deterministic enum order, overlap, recursive selection, spaces and
+brackets in paths, unmatched patterns and directories. A separate-unit
+regression verifies automatic imports
+of named/anonymous payload records, aliases and pointer types when extension
+headers include the family first. test-ppc-const joins test-all and LLVM CI.
+
+The previous implementation is preserved unchanged in tools/ppc-const-old with
+its JSON project format, preprocessor/type graph/evaluator and ownership checks.
+Its documentation and 116-test optional target are retained as
+ppc-const-old-ru.md and test-ppc-const-old. Both executables are installed.
+The compiler implementation and registration ABI are unchanged by this rewrite;
+const-union value layouts can shrink and require rebuilding affected modules.
+
+Standard #line handling now isolates operand preprocessing from outer #if
+groups, allowing directives inside include guards. The requested number applies
+to the following line (correcting an existing off-by-one); nested conditions and
+macro operands are covered in test/line.c. Prepared copies use these directives
+to retain original __FILE__/__LINE__ values around moved code.
+
 Case generalizations now require an explicit type for every specialization
 declaration, including default and + extensions. Tag-only alternatives use
 void (including comma-separated declarators). Bare-name extensions no longer

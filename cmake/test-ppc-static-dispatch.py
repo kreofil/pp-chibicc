@@ -121,7 +121,7 @@ class StaticDispatchTests(unittest.TestCase):
                       for i, source in enumerate(sources)]
             output, report = self.freeze(inputs, 'multi-'+mode)
             self.assertIn('multi_late', report['selected_families'])
-            self.assertNotIn('multi_remote', report['selected_families'])
+            self.assertIn('multi_remote', report['selected_families'])
             self.assertNotIn('multi_open_left', report['selected_families'])
             self.assertTrue({4, 6, 12, 24} <= {f['cell_count'] for f in report['functions']})
             for level in (0, 2):
@@ -136,14 +136,78 @@ class StaticDispatchTests(unittest.TestCase):
         self.freeze(self.base, 'too-small', expected=2, extra=('--family', 'registry_combine', '--max-cells', '5'))
         self.freeze(self.base, 'absent', expected=2, extra=('--family', 'absent'))
 
-    def test_incomplete_and_opaque_and_order_dependent(self):
+    def test_incomplete_and_order_dependent(self):
         self.freeze(self.base[:2], 'incomplete', expected=2, extra=('--family', 'registry_combine'))
-        opaque = self.compile_text('opaque', 'struct RegistryLeft; struct RegistryRight;\n'
-            'int registry_combine<struct RegistryLeft*a,struct RegistryRight*b>(int x)=0;\n')
         override = self.compile_text('private', '#include "api.h"\n'
             'static int registry_combine<RegistryLeft.one*a,RegistryRight.two*b>(int x){return 900+x;}\n')
-        for extra in (opaque, override):
-            self.freeze(self.base+[extra], 'blocked-'+extra.stem, expected=2,
+        self.freeze(self.base+[override], 'blocked-private', expected=2,
+                    extra=('--family', 'registry_combine'))
+
+    def opaque_fixture(self):
+        source = self.root/'test/llvm/support/closed-opaque-call.c'
+        opaque = self.compile_file(source, 'opaque-consumer')
+        text = (self.example/'main.c').read_text().replace('#include "api.h"',
+            '#include "api.h"\nint registry_from_opaque(RegistryLeft*,RegistryRight*,int);')
+        text = text.replace('registry_combine<a, b>(7) != expected',
+            'registry_combine<a, b>(7) != expected || registry_from_opaque(a,b,7) != expected')
+        main = self.compile_text('opaque-main', text)
+        return [main, *self.base[1:], opaque]
+
+    def test_opaque_multimethod_calls_resolve_after_link(self):
+        inputs = self.opaque_fixture()
+        standalone = self.reader.dispatch.collect(inputs, 4096)
+        self.assertEqual('blocked', standalone['functions'][0]['status'])
+        for index, order in enumerate((inputs, list(reversed(inputs)))):
+            output, report = self.freeze(order, 'opaque-order-'+str(index),
+                                          extra=('--family', 'registry_combine'))
+            self.assertEqual(['registry_combine'], report['selected_families'])
+            self.assertTrue(report['audit']['opaque_resolutions'])
+            for level, passes in ((0, 'verify'), (2, 'default<O2>')):
+                optimized = self.out/('opaque-'+str(index)+'-O'+str(level)+'.ll')
+                run(options.llvm_opt, '-S', '-passes='+passes, '-verify-each', output, '-o', optimized)
+                self.execute(optimized, optimized.stem, 'closed registry OK\n')
+        # A default handler may itself use only incomplete pointer types.
+        default = self.compile_text('opaque-default',
+            'struct RegistryLeft; struct RegistryRight;\n'
+            'int registry_combine<struct RegistryLeft*a,struct RegistryRight*b>(int x)\n'
+            '{return 100+10*get_spec_var_index(a)+get_spec_var_index(b)+x;}\n')
+        output, _ = self.freeze([inputs[0], inputs[1], default, inputs[3]], 'opaque-default-linked')
+        self.execute(output, 'opaque-default-linked', 'closed registry OK\n')
+
+    def test_open_and_legacy_views_remain_conservative(self):
+        inputs = self.opaque_fixture()
+        opened = self.compile_text('complete-open-view',
+            'typedef struct RegistryLeft {} enum {one} RegistryLeft;\n'
+            'typedef struct RegistryRight {} enum {one,two} const RegistryRight;\n'
+            'int registry_combine<RegistryLeft*a,RegistryRight*b>(int x)=0;\n')
+        self.freeze([*inputs[:3], opened], 'open-view-blocked', expected=2,
+                    extra=('--family', 'registry_combine'))
+        legacy = self.out/'legacy-opaque.ll'
+        legacy.write_text(re.sub(r'^!ppchibicc\.registry = .*\n', '', inputs[-1].read_text(), flags=re.M))
+        self.freeze([*inputs[:3], legacy], 'legacy-opaque-blocked', expected=2,
+                    extra=('--family', 'registry_combine'))
+
+    def test_opaque_bindings_and_counter_writes_are_checked(self):
+        inputs = self.opaque_fixture()
+        original = inputs[-1].read_text()
+        records = self.reader.registry_records(original)
+        ident, fields, axis = next(r for r in records if r[2][1] == 'axis')
+        forged = list(fields)
+        forged[-1] = ('ptr', 'forged_count')
+        bad_binding = re.sub('^!'+ident+r' = [^\n]*\n',
+            lambda _: self.reader.metadata_line(ident, forged), original, flags=re.M)
+        bad_binding += '\n@forged_count = common global i32 0, align 4\n'
+        runtime = next(r[2][5] for r in records if r[2][1] == 'runtime' and r[2][4] == 'allocate')
+        fn = self.reader.functions(original)[runtime]
+        start = fn['span'][0]+len('define '+fn['header']+' {\n')
+        point = original.index('\n', start)+1
+        bad_store = (original[:point]+'  store i32 1, ptr '+self.reader.quoted(axis[8])+
+                     ', align 1\n'+original[point:])
+        for name, text in [('binding', bad_binding), ('store', bad_store)]:
+            path = self.out/('opaque-bad-'+name+'.ll')
+            path.write_text(text)
+            run(options.llvm_as, path, '-o', path.with_suffix('.bc'))
+            self.freeze([*inputs[:3], path], 'opaque-bad-'+name, expected=2,
                         extra=('--family', 'registry_combine'))
 
     def test_unknown_native_dependency(self):
@@ -157,6 +221,24 @@ class StaticDispatchTests(unittest.TestCase):
         foreign.write_bytes(b'not an LLVM translation unit')
         self.freeze(self.base+[foreign], 'native-blocked', expected=2)
 
+    def test_scanf_abi_names_and_unknown_external_symbols(self):
+        names = ('scanf', 'fscanf', 'sscanf', 'vscanf', 'vfscanf', 'vsscanf')
+        for prefix in ('', '__isoc99_', '__isoc23_'):
+            declarations = '\n'.join('declare i32 @'+prefix+name+'(ptr, ...)' for name in names)
+            self.assertEqual(sorted(prefix+name for name in names), self.reader.check_externals(declarations))
+        for name in ('unknown_application', '__isoc99_application', '__isoc23_application'):
+            with self.assertRaisesRegex(ValueError, 'external function requires a user LLVM module: '+name):
+                self.reader.check_externals('declare i32 @'+name+'(ptr)')
+
+    def test_explicit_c_interface(self):
+        text = 'declare i32 @custom_call()\n@custom_data = external global i32\n'
+        self.assertEqual(['custom_call', 'custom_data'],
+                         self.reader.check_externals(text, ['custom_call'], ['custom_data']))
+        for functions, data in [(['__ppc_reserved'], []), (['bad-name'], []),
+                                (['custom'], ['custom']), (['stdout'], []), ([], ['tcgetattr'])]:
+            with self.assertRaises(ValueError):
+                self.reader.c_interface(functions, data)
+
     def test_table_writes_and_address_escapes(self):
         prefix = 'extern void **__ppc_registry_combine_table;\n'
         bodies = ['void touch(void){__ppc_registry_combine_table=0;}',
@@ -167,6 +249,10 @@ class StaticDispatchTests(unittest.TestCase):
         for i, body in enumerate(bodies):
             extra = self.compile_text('escape-'+str(i), prefix+body+'\n')
             self.freeze(self.base+[extra], 'escape-blocked-'+str(i), expected=2)
+        extra = self.compile_text('escape-C-interface', prefix+
+            'void custom_sink(void*); void touch(void){custom_sink(__ppc_registry_combine_table);}\n')
+        self.freeze(self.base+[extra], 'escape-C-interface-blocked', expected=2,
+                    extra=('--c-function=custom_sink',))
 
     def test_runtime_metadata_and_priorities_are_checked(self):
         original = self.base[1].read_text()

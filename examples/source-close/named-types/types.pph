@@ -1,0 +1,14 @@
+#ifndef NAMED_TYPES
+#define NAMED_TYPES
+typedef double Real;
+typedef struct Point { Real x, y; } Point;
+typedef Point Coordinate;
+typedef struct Pair { Coordinate point; int count; } Pair;
+typedef const Pair *PairPtr;
+typedef struct { int value; } Label;
+typedef union { int integer; double real; } CNumber;
+
+typedef struct Figure { Label label; } case { Pair pair; } Figure;
+int measure<Figure *value>(void) = 0;
+int from_extra(void);
+#endif
