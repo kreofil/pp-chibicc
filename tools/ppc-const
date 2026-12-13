@@ -190,37 +190,117 @@ def comment(fragment):
 
 def header_types(contents):
     """Index spelled type names in selected headers, without resolving C types."""
-    providers = {}
+    providers, records = {}, {}
     for path, text in contents.items():
         if path.suffix not in ('.h', '.pph'):
             continue
         code = [t for t in tokens(text) if t.kind != 'directive']
         matching, names, i = delimiters(code, path), set(), 0
         while i < len(code):
+            declared, finish, record = set(), None, False
             if (code[i].text in ('struct', 'union', 'enum') and i+2 < len(code)
                     and word(code[i+1].text) and code[i+2].text == '{'):
-                names.add(code[i+1].text)
+                declared.add(code[i+1].text)
+                finish = matching[i+2]+1
+                record = finish < len(code) and code[finish].text == ';'
+                while finish < len(code) and code[finish].text != ';':
+                    finish = matching[finish]+1 if finish in matching else finish+1
             if code[i].text == 'typedef':
                 # Collapse nested bodies/array bounds; retain declarator names.
-                part, j = [], i+1
+                part, j, generalization = [], i+1, False
                 while j < len(code) and code[j].text != ';':
+                    if (code[j].text in ('struct', 'union', 'enum') and j+2 < len(code)
+                            and word(code[j+1].text) and code[j+2].text == '{'):
+                        declared.add(code[j+1].text)
                     if j in matching:
                         if code[j].text == '(' and j+2 < matching[j] and code[j+1].text == '*':
-                            names.add(code[j+2].text)
+                            declared.add(code[j+2].text)
+                        if code[j].text == '{':
+                            generalization |= matching[j]+1 < len(code) and code[matching[j]+1].text in KINDS
+                            record = True
                         part += [code[j].text, code[matching[j]].text]
                         j = matching[j]+1
                     else:
                         part.append(code[j].text)
                         j += 1
-                names.update(re.findall(r'\b([A-Za-z_]\w*)\s*(?:\[\s*\]\s*|\(\s*\)\s*)*(?=,|;)',
-                                        ' '.join(part)+' ;'))
-            i = matching[i]+1 if i in matching else i+1
+                declared.update(re.findall(r'\b([A-Za-z_]\w*)\s*(?:\[\s*\]\s*|\(\s*\)\s*)*(?=,|;)',
+                                           ' '.join(part)+' ;'))
+                finish = j
+                record = not generalization
+            names.update(declared)
+            if record and finish is not None and finish < len(code):
+                for name in declared:
+                    records.setdefault((path, name), []).append((code[i].start, code[finish].end, declared))
+            i = finish+1 if finish is not None else matching[i]+1 if i in matching else i+1
         names.difference_update(('void', 'char', 'short', 'int', 'long', 'float', 'double',
                                  'signed', 'unsigned', '_Bool', 'bool', 'const', 'volatile',
                                  'restrict', '_Atomic', '__attribute__', '__declspec'))
         for name in names:
             providers.setdefault(name, []).append(path)
-    return providers
+    return providers, records
+
+
+def selected_includes(contents):
+    """Resolve literal relative includes only among the explicitly selected files."""
+    links = {}
+    for path, text in contents.items():
+        links[path] = {(path.parent/m[1]).resolve() for t in tokens(text)
+                       if t.kind == 'directive'
+                       for m in [re.match(r'#\s*include\s*"([^"]+)"', t.text)] if m
+                       if (path.parent/m[1]).resolve() in contents}
+    return links
+
+
+def type_prelude(base, referenced, contents, providers, records, links, aliases):
+    """Move a cyclic payload's spelled record definition ahead of its family."""
+    def reaches(path, seen):
+        if path == base.path:
+            return True
+        if path in seen:
+            return False
+        seen.add(path)
+        return any(reaches(child, seen) for child in links.get(path, ()))
+
+    family = {base.name}
+    while True:
+        expanded = family | {name for name, target in aliases.items() if target in family}
+        if expanded == family:
+            break
+        family = expanded
+    dependencies, moved, visited = set(), {}, set()
+    def require(name):
+        if name in family or name in visited:
+            return
+        visited.add(name)
+        for path in providers.get(name, []):
+            if path == base.path:
+                continue
+            if not reaches(path, set()):
+                dependencies.add(path)
+                continue
+            if (path, name) not in records:
+                raise ValueError(str(path)+': cannot move cyclic type '+name+'; put its definition in an independent header')
+            for start, end, declared in records[path, name]:
+                key = path, start, end
+                if key in moved:
+                    continue
+                fragment = contents[path][start:end]
+                if any(t.conditional or t.kind == 'directive' for t in tokens(contents[path])
+                       if start <= t.start < end):
+                    raise ValueError(str(path)+': select one preprocessor configuration before moving '+name)
+                visited.update(declared)
+                for token in tokens(fragment):
+                    if token.kind == 'word':
+                        require(token.text)
+                moved[key] = fragment
+    for name in sorted(referenced):
+        require(name)
+    prelude = ''
+    if moved:
+        prelude = 'struct '+base.name+';\n'
+        prelude += ''.join('typedef struct '+base.name+' '+name+';\n' for name in sorted(family) if name in aliases)
+        prelude += ''.join(fragment+'\n' for fragment in moved.values())
+    return dependencies, prelude, moved
 
 
 def closed_header(name, base, extensions, includes):
@@ -244,8 +324,9 @@ def transform(contents, root):
     for item in declarations:
         name = item.name if item.kind or item.tagged else canonical(item.name, aliases)
         groups.setdefault(name, []).append(item)
-    providers = header_types(contents)
-    edits, generated = {}, {}
+    providers, records = header_types(contents)
+    links = selected_includes(contents)
+    edits, generated, moved_types = {}, {}, set()
     for name, items in groups.items():
         bases = [d for d in items if d.kind]
         extensions = [d for d in items if not d.kind]
@@ -263,12 +344,17 @@ def transform(contents, root):
             raise ValueError('generated header would overwrite a selected file: '+str(header))
         referenced = {t.text for item in items for t in tokens(item.prefix+' '+item.body)
                       if t.kind == 'word'}
-        referenced.discard(name)
-        dependencies = {path for name in referenced for path in providers.get(name, [])
-                        if path != base.path}
+        dependencies, prelude, moved = type_prelude(base, referenced, contents, providers, records, links, aliases)
         includes = ''.join('#include "'+Path(os.path.relpath(path, (root/header).parent)).as_posix()+'"\n'
                            for path in contents if path in dependencies)
-        generated[header] = closed_header(name, base, extensions, includes)
+        generated[header] = closed_header(name, base, extensions, includes+prelude)
+        for (path, start, end), fragment in moved.items():
+            if (path, start, end) in moved_types:
+                raise ValueError(str(path)+': a payload shared by several cyclic families needs an independent header')
+            moved_types.add((path, start, end))
+            include = Path(os.path.relpath(root/header, path.parent)).as_posix()
+            replacement = '\n'+comment(fragment)+'\n#include "'+include+'"\n'
+            edits.setdefault(path, []).append((start, end, replacement))
         for item in items:
             replacement = '\n'+comment(contents[item.path][item.start:item.end])+'\n'
             if item.kind:

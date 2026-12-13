@@ -3,6 +3,20 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
+The compact ppc-const transformer now breaks a selected payload header's cycle
+back to its family, including transitive literal relative includes. Ordinary
+record definitions and their needed typedefs move verbatim into the existing
+const header, after family forward declarations and before the closed family.
+Their old locations are commented and include the generated header. Existing
+includes and the original project remain unchanged, so decorator handlers still
+see Figure.decor when including only the decorator header, in either include
+order. No compiler/preprocessor, unselected-file discovery or extra payload
+headers are added. Macro-dependent payloads and payloads shared by several
+cyclic families still need an independent header. The 13-case const suite adds
+recursive dispatch, alias/forward typedefs, transitive includes and native,
+LLVM and closed-program execution. Both supplied decorator archives were
+rebuilt and compared with their reference output.
+
 Closed-program table freezing now resolves incomplete pointer views after
 llvm-link, without requiring a container or caller to include the full type.
 Supplementary ppchibicc.registry.v2 metadata distinguishes incomplete, complete
@@ -85,8 +99,8 @@ the generalization, with relative paths, preserving types formerly visible only
 after including an extension header. Anonymous-record typedefs, simple aliases
 and pointer payloads are covered; unrelated headers are not added. This fixes
 the adapter pattern where figure.h precedes rectangle.h/triangle.h/circle.h.
-Payload headers must be self-contained and independent of the family being
-defined; source-local payload types must be put in an explicitly selected header.
+Payload headers must be self-contained except for the family-pointer cycle
+handled above; source-local payload types must be put in an explicitly selected header.
 The script invokes no compiler/preprocessor and performs no C type/expression
 resolution. It does not follow or rewrite existing includes, copy unlisted files,
 emit JSON/.i/maps or generate build systems. The programmer selects one complete
@@ -97,7 +111,7 @@ protected without ownership manifests or hashes.
 
 examples/ppc-const demonstrates a text selection and handwritten CMake combining
 copied PPC units with an original plain-C source and unselected helper header.
-Twelve integration scenarios cover all four forms, aliases, raw complex fields,
+Thirteen integration scenarios cover all four forms, aliases, raw complex fields,
 trailing enum commas, comments/literals, CRLF, path/list resolution, unchanged
 includes/originals, unlisted headers, output protection, native/LLVM O0/O2/closed
 builds and installation. Glob checks cover literal CLI patterns, list-relative

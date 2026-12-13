@@ -264,6 +264,77 @@ int value<Figure.rect *f>(void) { return f->rect.x+f->rect.y; }
         run(options.compiler, self.output/'main.c', self.output/'handler.c', '-o', executable)
         run(executable)
 
+    def test_recursive_decorator_payload_keeps_both_include_orders(self):
+        family = self.source('inc/figure.h', '''#ifndef FIGURE_H
+#define FIGURE_H
+typedef struct Figure {} case { int plain; } Figure;
+typedef Figure Shape;
+#endif
+''')
+        bridge = self.source('inc/bridge.h', '#ifndef BRIDGE_H\n#define BRIDGE_H\n#include "figure.h"\n#endif\n')
+        color = self.source('types/color.h', '#ifndef COLOR_H\n#define COLOR_H\ntypedef unsigned Color;\n#endif\n')
+        decorator = self.source('types/decorator.h', '''#ifndef DECORATOR_H
+#define DECORATOR_H
+#include "../inc/bridge.h"
+#include "color.h"
+typedef struct Decorator {
+  Color color;
+  Shape *f; // pointer back to the family, not a recursive value
+} Decorator;
+Figure + { Decorator decor; };
+#endif
+''')
+        main = self.source('main.c', '''#include "inc/figure.h"
+#include "types/decorator.h"
+int value<Figure *f>(void);
+int other(void);
+int main(void) {
+  Figure.plain p; p.plain=7;
+  Figure.decor d; d.decor.f=&p; d.decor.color=4;
+  return value<&d>()!=11 || other()!=3;
+}
+''')
+        handler = self.source('handler.c', '''#include "types/decorator.h"
+int value<Figure *f>(void) { return -1; }
+int value<Figure.plain *f>(void) { return f->plain; }
+int value<Figure.decor *f>(void) { return value<f->decor.f>()+f->decor.color; }
+int other(void) { Figure.decor d; d.decor.color=3; return d.decor.color; }
+''')
+        files = [main, handler, decorator, family, bridge, color]
+        before = {p: p.read_bytes() for p in files}
+        original = self.root/'original'
+        run(options.compiler, main, handler, '-o', original)
+        run(original)
+        self.prepare(*files)
+        generated = (self.output/'inc/ppc-const-Figure.pph').read_text()
+        self.assertIn('typedef struct Figure Shape;', generated)
+        self.assertLess(generated.index('typedef struct Decorator'), generated.index('struct Figure {} case'))
+        self.assertIn('#include "../types/color.h"', generated)
+        self.assertNotIn('#include "../types/decorator.h"', generated)
+        self.assertIn('//| typedef struct Decorator', (self.output/'types/decorator.h').read_text())
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+            copied = (self.output/path.relative_to(self.root)).read_text()
+            for directive in re.findall(r'^#include[^\n]*', data.decode(), re.M):
+                self.assertIn(directive, copied)
+        modes = [('native', [])]
+        if all(shutil.which(name) for name in ('llvm-as', 'opt', 'llc', 'llvm-link')):
+            modes += [('llvm', ['--backend=llvm', '-O2']), ('closed', ['--closed-program', '-O2'])]
+        for name, flags in modes:
+            with self.subTest(mode=name):
+                executable = self.root/name
+                run(options.compiler, *flags, self.output/'main.c', self.output/'handler.c', '-o', executable)
+                run(executable)
+        # A separate forward typedef and a payload alias must move with the record.
+        decorator.write_text(before[decorator].decode().replace('typedef struct Decorator {',
+            'typedef struct Decorator Decorator;\nstruct Decorator {').replace(
+            '} Decorator;', '};\ntypedef Decorator Wrapped;').replace('Decorator decor;', 'Wrapped decor;'))
+        shutil.rmtree(self.output)
+        self.prepare(*files)
+        executable = self.root/'separate-typedef'
+        run(options.compiler, self.output/'main.c', self.output/'handler.c', '-o', executable)
+        run(executable)
+
     def test_unlisted_headers_are_not_discovered(self):
         self.source('types.pph', 'struct Missing {} case { int first; };\n')
         source = self.source('main.ppc', '#include "types.pph"\nstruct Missing + { int second; };\n')
