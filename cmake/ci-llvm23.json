@@ -1,27 +1,27 @@
 {
-  "version": "23.1.6",
+  "version": "23.1.8",
   "distribution": "ubuntu-24.04",
   "architecture": "amd64",
   "packages": [
     {
       "name": "libllvm23",
-      "url": "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-23/libllvm23_23.1.6~++20261116013850+5b10d2d74929-1~exp1~20261116133903.98_amd64.deb",
-      "sha256": "a3b17b5e6276a4de77eb75a8ee6c6889bae487bd08c8303b53aa25061d5fe833"
+      "url": "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-23/libllvm23_23.1.8~++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108_amd64.deb",
+      "sha256": "db429d708795d37738dfce574217e2d63714bc57c99380fc8ef30a86dc0f6d8b"
     },
     {
       "name": "llvm-23",
-      "url": "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-23/llvm-23_23.1.6~++20261116013850+5b10d2d74929-1~exp1~20261116133903.98_amd64.deb",
-      "sha256": "1b513e3fbe8857f9d7a9a7ad7999e346d4f71c7d5cc6cdddec5f89f8ea4c7866"
+      "url": "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-23/llvm-23_23.1.8~++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108_amd64.deb",
+      "sha256": "49d3563e796ed5148de366c3111f15ea334c0c9af5df6e9eb4280271af69e60e"
     },
     {
       "name": "llvm-23-runtime",
-      "url": "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-23/llvm-23-runtime_23.1.6~++20261116013850+5b10d2d74929-1~exp1~20261116133903.98_amd64.deb",
-      "sha256": "65de962f3f5ed36b5e4d48ea24c8d2a388b88b2ce7bed1eabc5dc5c55b51abcb"
+      "url": "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-23/llvm-23-runtime_23.1.8~++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108_amd64.deb",
+      "sha256": "1afaf93b33ad3b44f423644ec9c51eb17b6eb32ed8a0e6bb555539ac7751c274"
     },
     {
       "name": "llvm-23-linker-tools",
-      "url": "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-23/llvm-23-linker-tools_23.1.6~++20261116013850+5b10d2d74929-1~exp1~20261116133903.98_amd64.deb",
-      "sha256": "3bf6427120dc267c3e8b86e626490683b2e15df974b15b6a93ef5cdbce6b45e2"
+      "url": "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-23/llvm-23-linker-tools_23.1.8~++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108_amd64.deb",
+      "sha256": "c857e5de2175dd9292ef4a6d3d5a85aa53691daf9d0a689dce50caa43255a2cb"
     }
   ]
 }

@@ -3490,6 +3490,7 @@ static void ppc_spec_members(Token **rest, Token *tok, Type *ty, bool pointers_o
       mem->name = mem->ty->name;
       mem->idx = idx++;
       mem->align = attr.align ? attr.align : mem->ty->align;
+      mem->ppc_deferred_align = !attr.align && mem->ty->size < 0;
 
       if (consume(&tok, tok, ":")) {
         bitfield_width(&tok, tok, mem, &attr);
@@ -3992,6 +3993,12 @@ static Type *ppc_direct_specialization_type(Type *base, Token *name) {
   Member *spec = find_ppc_spec(base, name);
   if (!spec)
     return NULL;
+
+  complete_type(spec->ty);
+  if (spec->ty->size < 0)
+    error_tok(name, "PPC specialization requires a complete payload type at its use");
+  if (spec->ppc_deferred_align)
+    spec->align = spec->ty->align;
 
   if (spec->ppc_ty)
     return spec->ppc_ty;

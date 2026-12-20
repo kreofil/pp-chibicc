@@ -446,6 +446,7 @@ struct Member {
 
   // Cached struct type for a PPC specialization member.
   Type *ppc_ty;
+  bool ppc_deferred_align; // Payload was incomplete; use its final alignment
   bool is_ppc_default_spec_member;
   bool is_ppc_pointer_zero_member;
   bool is_ppc_union_storage;

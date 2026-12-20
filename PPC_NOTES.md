@@ -3,19 +3,27 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
-The compact ppc-const transformer now breaks a selected payload header's cycle
-back to its family, including transitive literal relative includes. Ordinary
-record definitions and their needed typedefs move verbatim into the existing
-const header, after family forward declarations and before the closed family.
-Their old locations are commented and include the generated header. Existing
-includes and the original project remain unchanged, so decorator handlers still
-see Figure.decor when including only the decorator header, in either include
-order. No compiler/preprocessor, unselected-file discovery or extra payload
-headers are added. Macro-dependent payloads and payloads shared by several
-cyclic families still need an independent header. The 13-case const suite adds
-recursive dispatch, alias/forward typedefs, transitive includes and native,
-LLVM and closed-program execution. Both supplied decorator archives were
-rebuilt and compared with their reference output.
+The compact ppc-const transformer now resolves cyclic named case payloads
+through forward declarations instead of moving their definitions. This also
+handles a payload that is itself a closed case family containing the original
+family as an alternative. Literal relative include links are matched only
+among selected files. Ordinary cyclic records, tagged unions and simple aliases
+use the same path for plain alternatives; independent payload headers retain
+their existing imports. Defaults with embedded data, inline union storage and
+complex declarators still need complete definitions; the existing textual move
+remains available for supported anonymous payload cycles. Existing includes and
+original files are preserved, without extra payload headers or preprocessing.
+The compiler completes a case payload and applies its final natural alignment
+when materializing a concrete specialization. Explicit _Alignas is preserved;
+using a specialization before its payload definition now diagnoses incompleteness.
+This fixes stale alignment captured by a forward declaration, including long
+and union payloads. No runtime registration ABI changes. The 14-case const suite
+covers recursive case dispatch with both include orders, aliases, a tagged union
+and native/LLVM/closed execution. Native/stage2/LLVM PPC regressions check 8/16-byte
+layout and rejection of incomplete payload use. The supplied internal-decorator
+archive produces its reference output after preparation without moving Decorator.
+CI LLVM packages are repinned to checksum-verified 23.1.8 because the previously
+pinned 23.1.6 URLs now return 404; historical benchmark results remain unchanged.
 
 Closed-program table freezing now resolves incomplete pointer views after
 llvm-link, without requiring a container or caller to include the full type.
@@ -111,7 +119,7 @@ protected without ownership manifests or hashes.
 
 examples/ppc-const demonstrates a text selection and handwritten CMake combining
 copied PPC units with an original plain-C source and unselected helper header.
-Thirteen integration scenarios cover all four forms, aliases, raw complex fields,
+Fourteen integration scenarios cover all four forms, aliases, raw complex fields,
 trailing enum commas, comments/literals, CRLF, path/list resolution, unchanged
 includes/originals, unlisted headers, output protection, native/LLVM O0/O2/closed
 builds and installation. Glob checks cover literal CLI patterns, list-relative

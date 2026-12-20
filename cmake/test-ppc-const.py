@@ -307,11 +307,10 @@ int other(void) { Figure.decor d; d.decor.color=3; return d.decor.color; }
         run(original)
         self.prepare(*files)
         generated = (self.output/'inc/ppc-const-Figure.pph').read_text()
-        self.assertIn('typedef struct Figure Shape;', generated)
         self.assertLess(generated.index('typedef struct Decorator'), generated.index('struct Figure {} case'))
-        self.assertIn('#include "../types/color.h"', generated)
+        self.assertIn('typedef struct Decorator Decorator;', generated)
         self.assertNotIn('#include "../types/decorator.h"', generated)
-        self.assertIn('//| typedef struct Decorator', (self.output/'types/decorator.h').read_text())
+        self.assertNotIn('//| typedef struct Decorator', (self.output/'types/decorator.h').read_text())
         for path, data in before.items():
             self.assertEqual(data, path.read_bytes())
             copied = (self.output/path.relative_to(self.root)).read_text()
@@ -325,15 +324,79 @@ int other(void) { Figure.decor d; d.decor.color=3; return d.decor.color; }
                 executable = self.root/name
                 run(options.compiler, *flags, self.output/'main.c', self.output/'handler.c', '-o', executable)
                 run(executable)
-        # A separate forward typedef and a payload alias must move with the record.
+        # Forward the alias too, preserving the complete record in its own header.
         decorator.write_text(before[decorator].decode().replace('typedef struct Decorator {',
             'typedef struct Decorator Decorator;\nstruct Decorator {').replace(
             '} Decorator;', '};\ntypedef Decorator Wrapped;').replace('Decorator decor;', 'Wrapped decor;'))
         shutil.rmtree(self.output)
         self.prepare(*files)
+        self.assertIn('typedef struct Decorator Wrapped;', (self.output/'inc/ppc-const-Figure.pph').read_text())
         executable = self.root/'separate-typedef'
         run(options.compiler, self.output/'main.c', self.output/'handler.c', '-o', executable)
         run(executable)
+
+    def test_case_payload_can_be_another_recursive_const_family(self):
+        family = self.source('figure.h', '''#ifndef FIGURE_H
+#define FIGURE_H
+typedef struct Figure {} case { default void empty; long number; } Figure;
+#endif
+''')
+        decorator = self.source('decorator.h', '''#ifndef DECORATOR_H
+#define DECORATOR_H
+#include "figure.h"
+typedef struct Decorator { long color; } case { Figure figure; } const Decorator;
+union Link { long number; Figure *f; };
+Figure + { Decorator decor; union Link link; };
+#endif
+''')
+        main = self.source('main.c', '''#include "figure.h"
+#include "decorator.h"
+#include <stdlib.h>
+long value<Figure *f>(void);
+long other(void);
+int main(void) {
+  Figure.decor *d=create_spec(Figure.decor.number);
+  d->decor.color=4;
+  Decorator.figure *inside=&d->decor;
+  Figure.number *n=&inside->figure;
+  n->number=7;
+  long result=value<d>();
+  free(d);
+  Figure.link link; link.link.number=9;
+  return result!=11 || other()!=24 || sizeof(Figure.link)!=16 ||
+    __alignof__(Figure.link)!=8 || (char*)&link.link-(char*)&link!=8;
+}
+''')
+        handler = self.source('handler.c', '''#include "decorator.h"
+long value<Figure *f>(void) { return -1; }
+long value<Figure.number *f>(void) { return f->number; }
+long value<Figure.decor *f>(void) {
+  Decorator.figure *inside=&f->decor;
+  return value<&inside->figure>()+f->decor.color;
+}
+long other(void) { return sizeof(Figure.decor); }
+''')
+        files = [family, decorator, main, handler]
+        before = {p: p.read_bytes() for p in files}
+        original = self.root/'original'
+        run(options.compiler, main, handler, '-o', original)
+        run(original)
+        self.prepare(*files)
+        generated = (self.output/'ppc-const-Figure.pph').read_text()
+        self.assertIn('typedef struct Decorator Decorator;', generated)
+        self.assertIn('union Link;', generated)
+        self.assertNotIn('#include "decorator.h"', generated)
+        self.assertIn('case { Figure figure; } const Decorator;', (self.output/'decorator.h').read_text())
+        for path, data in before.items():
+            self.assertEqual(data, path.read_bytes())
+        modes = [('native', [])]
+        if all(shutil.which(name) for name in ('llvm-as', 'opt', 'llc', 'llvm-link')):
+            modes += [('llvm', ['--backend=llvm', '-O2']), ('closed', ['--closed-program', '-O2'])]
+        for name, flags in modes:
+            with self.subTest(mode=name):
+                executable = self.root/name
+                run(options.compiler, *flags, self.output/'main.c', self.output/'handler.c', '-o', executable)
+                run(executable)
 
     def test_unlisted_headers_are_not_discovered(self):
         self.source('types.pph', 'struct Missing {} case { int first; };\n')
