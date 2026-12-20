@@ -166,8 +166,8 @@ struct Obj {
   StringArray refs;
 };
 
-// A read-only snapshot for LLVM dispatch metadata. An open/opaque family
-// contributes only its name and all_closed=false, never fixed coordinates.
+// A read-only snapshot for LLVM dispatch metadata. Non-closed views retain
+// bindings for whole-program resolution; ordinary reports stay conservative.
 typedef struct PpcDispatchHandlerInfo PpcDispatchHandlerInfo;
 struct PpcDispatchHandlerInfo {
   PpcDispatchHandlerInfo *next;
@@ -188,6 +188,7 @@ struct PpcDispatchInfo {
   PpcDispatchInfo *next;
   char *name;
   Obj *table;
+  Obj *fallback;
   Type *function_ty;
   Type **bases;
   int arity;
@@ -445,6 +446,7 @@ struct Member {
 
   // Cached struct type for a PPC specialization member.
   Type *ppc_ty;
+  bool ppc_deferred_align; // Payload was incomplete; use its final alignment
   bool is_ppc_default_spec_member;
   bool is_ppc_pointer_zero_member;
   bool is_ppc_union_storage;

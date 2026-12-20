@@ -1,0 +1,11 @@
+#ifndef SOURCE_CLOSE_POINTER_TYPES
+#define SOURCE_CLOSE_POINTER_TYPES
+typedef struct Rectangle { int x, y; } Rectangle;
+typedef struct Triangle { int a, b, c; } Triangle;
+typedef struct Figure { int color; } nullptr {
+  Rectangle *rect, *box;
+} Figure;
+typedef Figure FigureAlias;
+int value<Figure *figure>(void) = 0;
+int from_extra(void);
+#endif

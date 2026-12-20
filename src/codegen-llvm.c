@@ -1562,6 +1562,45 @@ static char *llvm_metadata_string(char *s) {
   return buf;
 }
 
+// Separate view metadata preserves the incomplete/closed distinction without
+// changing standalone v2 reports or requiring complete types in every unit.
+static int llvm_registry_metadata(FILE *out, int id, char *source, PpcDispatchInfo *infos) {
+  for (PpcDispatchInfo *info = infos; info; info = info->next) {
+    char *name = llvm_metadata_string(info->name);
+    Type *ty = info->function_ty;
+    char *signature = format("%s%s (%s)", llvm_abi_attr(ty->return_ty),
+                            llvm_return_type(ty->return_ty), llvm_parameters(ty, false, true));
+    fprintf(out, "!%d = !{!\"ppchibicc.registry.v2\", !\"family\", %s, %s, %s, i32 %d, ptr %s, i1 %s}\n",
+            id++, source, name, llvm_metadata_string(signature), info->arity,
+            llvm_global_name(info->table->name), info->all_closed ? "true" : "false");
+    for (int i = 0; i < info->arity; i++) {
+      Type *base = info->bases[i];
+      fprintf(out, "!%d = !{!\"ppchibicc.registry.v2\", !\"axis\", %s, %s, i32 %d, %s, i1 %s, i1 %s, ptr %s}\n",
+              id++, source, name, i, llvm_metadata_string(base->ppc_name),
+              base->size < 0 ? "true" : "false", base->is_ppc_const_generalization ? "true" : "false",
+              llvm_global_name(base->ppc_count_var->name));
+    }
+    if (info->all_closed)
+      continue;
+    for (PpcDispatchRuntimeInfo *r = info->runtime; r; r = r->next)
+      fprintf(out, "!%d = !{!\"ppchibicc.registry.v2\", !\"runtime\", %s, %s, !\"%s\", ptr %s}\n",
+              id++, source, name, r->role, llvm_global_name(r->fn->name));
+    for (PpcDispatchHandlerInfo *h = info->handlers; h; h = h->next) {
+      char *coordinate = h->is_default ? "*" : "";
+      if (!h->is_default)
+        for (int i = 0; i < info->arity; i++)
+          coordinate = format("%s%s%d", coordinate, i ? "," : "", h->indices[i]);
+      fprintf(out, "!%d = !{!\"ppchibicc.registry.v2\", !\"handler\", %s, %s, %s, ptr %s, i1 %s, i1 %s}\n",
+              id++, source, name, llvm_metadata_string(coordinate), llvm_global_name(h->fn->name),
+              h->fn->is_definition ? "true" : "false", h->fn->is_static ? "true" : "false");
+    }
+    if (info->fallback)
+      fprintf(out, "!%d = !{!\"ppchibicc.registry.v2\", !\"fallback\", %s, %s, ptr %s}\n",
+              id++, source, name, llvm_global_name(info->fallback->name));
+  }
+  return id;
+}
+
 static void llvm_dispatch_metadata(void) {
   char *buf;
   size_t len;
@@ -1569,7 +1608,8 @@ static void llvm_dispatch_metadata(void) {
   int id = 0;
   char *source = llvm_metadata_string(base_file);
   fprintf(out, "!%d = !{!\"ppchibicc.dispatch.v2\", !\"unit\", %s}\n", id++, source);
-  for (PpcDispatchInfo *info = ppc_dispatch_info(); info; info = info->next) {
+  PpcDispatchInfo *infos = ppc_dispatch_info();
+  for (PpcDispatchInfo *info = infos; info; info = info->next) {
     char *name = llvm_metadata_string(info->name);
     if (!info->all_closed) {
       fprintf(out, "!%d = !{!\"ppchibicc.dispatch.v2\", !\"excluded\", %s, %s, !\"open-or-opaque\"}\n",
@@ -1614,11 +1654,20 @@ static void llvm_dispatch_metadata(void) {
               h->fn->is_static ? "true" : "false");
     }
   }
+  int dispatch_end = id;
+  id = llvm_registry_metadata(out, id, source, infos);
   fclose(out);
   fprintf(llvm_out, "!ppchibicc.dispatch = !{");
-  for (int i = 0; i < id; i++)
+  for (int i = 0; i < dispatch_end; i++)
     fprintf(llvm_out, "%s!%d", i ? ", " : "", i);
-  fprintf(llvm_out, "}\n%s", buf);
+  fprintf(llvm_out, "}\n");
+  if (id != dispatch_end) {
+    fprintf(llvm_out, "!ppchibicc.registry = !{");
+    for (int i = dispatch_end; i < id; i++)
+      fprintf(llvm_out, "%s!%d", i != dispatch_end ? ", " : "", i);
+    fprintf(llvm_out, "}\n");
+  }
+  fprintf(llvm_out, "%s", buf);
 }
 
 void codegen_llvm(Obj *prog, FILE *out) {

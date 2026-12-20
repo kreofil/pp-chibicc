@@ -1,0 +1,19 @@
+#ifndef RECURSIVE_TYPES
+#define RECURSIVE_TYPES
+typedef struct Node Node;
+typedef Node *NodePtr;
+typedef NodePtr Children[2];
+struct Node {
+  int value;
+  Children child;
+};
+
+typedef struct Owner Owner;
+typedef struct Link Link;
+struct Owner { int bias; Link *first; };
+struct Link { int value; Owner *owner; Link *next; };
+
+typedef struct Value { NodePtr root; } case { Node tree; } Value;
+int measure<Value *value>(void) = 0;
+int from_extra(void);
+#endif

@@ -3,6 +3,34 @@
 struct Triangle { int a, b, c; };
 struct Rectangle { int x, y; };
 
+typedef struct ForwardPayload ForwardPayload;
+typedef union ForwardValue ForwardValue;
+struct ForwardCase {} case {
+  ForwardPayload record;
+  ForwardValue value;
+  _Alignas(16) ForwardPayload aligned;
+} const;
+struct ForwardPayload { long number; };
+union ForwardValue { long number; double real; };
+
+static void test_forward_case_payloads(void) {
+  struct ForwardCase.record record;
+  struct ForwardCase.value value;
+  struct ForwardCase.aligned aligned;
+  ASSERT(16, sizeof(record));
+  ASSERT(8, _Alignof(struct ForwardCase.record));
+  ASSERT(8, (char *)&record.record-(char *)&record);
+  ASSERT(16, sizeof(value));
+  ASSERT(8, _Alignof(struct ForwardCase.value));
+  ASSERT(8, (char *)&value.value-(char *)&value);
+  ASSERT(32, sizeof(aligned));
+  ASSERT(16, _Alignof(struct ForwardCase.aligned));
+  ASSERT(16, (char *)&aligned.aligned-(char *)&aligned);
+  record.record.number=123;
+  value.value.number=456;
+  ASSERT(579, record.record.number+value.value.number);
+}
+
 struct Figure { int color; } case { struct Triangle triangle; };
 struct Figure + { struct Rectangle rectangle; };
 
@@ -638,6 +666,7 @@ static void test_enum_feature_assignment(void) {
 }
 
 int main() {
+  test_forward_case_payloads();
   // Closed tags are constants even when a native VLA needs a runtime loop.
   ASSERT(3, ({ int n = 3; ConstKind.number values[n];
                get_spec_var_index(&values[2]); }));

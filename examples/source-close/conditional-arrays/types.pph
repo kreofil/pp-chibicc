@@ -1,0 +1,16 @@
+#ifndef CONDITIONAL_ARRAY_TYPES
+#define CONDITIONAL_ARRAY_TYPES
+enum { BASE_ROWS=1, ROWS=BASE_ROWS ? BASE_ROWS+1 : 1,
+       COLUMNS=ROWS>1 ? (1U<<ROWS)-1 : 1, LABEL_SIZE=COLUMNS*2+2 };
+typedef int Row[COLUMNS>0 ? COLUMNS : 1];
+typedef Row Matrix[ROWS>1 ? ROWS : 1];
+typedef struct Node Node;
+typedef Node *Children[ROWS>1 ? ROWS : 1];
+struct Node { int value; Children child; };
+
+typedef struct Data { char label[LABEL_SIZE>0 ? LABEL_SIZE : 1]; } case {
+  int numbers[ROWS>1 ? ROWS : 1][COLUMNS>0 ? COLUMNS : 1];
+} Data;
+int total<Data *value>(void) = 0;
+int from_extra(void);
+#endif

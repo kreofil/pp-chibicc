@@ -740,6 +740,11 @@ struct ClosedTag {} case { void first; } const;
 struct ClosedTag + { void second; };
 int main() { return 0; }
 EOF
+expect_fail 'PPC rejects use of an incomplete case payload' <<'EOF'
+struct Missing;
+struct Pending {} case { struct Missing payload; } const;
+int main() { struct Pending.payload p; return 0; }
+EOF
 expect_fail 'PPC rejects obsolete disabled zero syntax' <<'EOF'
 typedef struct ClosedEnum { int n; } case { void one; } = 0 ClosedEnum;
 int main() { return 0; }

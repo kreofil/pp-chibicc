@@ -1,0 +1,17 @@
+#ifndef INTEGER_CAST_TYPES
+#define INTEGER_CAST_TYPES
+enum { RAW_ROWS=258, ROWS=(unsigned char)RAW_ROWS,
+       COLUMNS=(unsigned short)((1U<<(unsigned)ROWS)-1),
+       LABEL_SIZE=(int)((unsigned)COLUMNS*2U+2U) };
+typedef int Row[(unsigned)COLUMNS];
+typedef Row Matrix[(unsigned char)ROWS];
+typedef struct Node Node;
+typedef Node *Children[(unsigned short)ROWS];
+struct Node { int value; Children child; };
+
+typedef struct Data { char label[(bool)ROWS ? (unsigned)LABEL_SIZE : 1]; } case {
+  int numbers[(int)ROWS][(unsigned short)COLUMNS];
+} Data;
+int total<Data *value>(void) = 0;
+int from_extra(void);
+#endif

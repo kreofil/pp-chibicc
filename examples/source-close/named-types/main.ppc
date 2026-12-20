@@ -1,0 +1,13 @@
+#include "types.pph"
+int puts(const char *);
+
+int main(void) {
+  Figure.pair value;
+  value.label.value = 4;
+  value.pair.point.x = 1;
+  value.pair.point.y = 2;
+  value.pair.count = 3;
+  if (measure<&value>() != 10 || from_extra() != 12 || get_spec_size(Figure) != 5) return 1;
+  puts("named types OK");
+  return 0;
+}

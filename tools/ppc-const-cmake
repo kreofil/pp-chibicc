@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Prepare a separate CMake project from a stable PPC source tree, once."""
+import argparse
+import fnmatch
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def cmake_string(text):
+    equals = ''
+    while ']'+equals+']' in text:
+        equals += '='
+    return '['+equals+'['+text+']'+equals+']'
+
+
+def closed_options(targets, optimization, module):
+    items = ' '.join(cmake_string(name) for name in dict.fromkeys(targets))
+    return '''
+# Prepared by ppc-const-cmake. Source transformation is an explicit, one-time step.
+include('''+cmake_string(str(module))+''')
+foreach(_ppc_const_target IN ITEMS '''+items+''')
+  if(NOT TARGET "${_ppc_const_target}")
+    message(FATAL_ERROR "Prepared project target does not exist: ${_ppc_const_target}")
+  endif()
+  get_target_property(_ppc_const_kind "${_ppc_const_target}" TYPE)
+  if(_ppc_const_kind STREQUAL "OBJECT_LIBRARY")
+    ppchibicc_enable_closed_program("${_ppc_const_target}")
+  else()
+    ppchibicc_enable_closed_program("${_ppc_const_target}" OPTIMIZATION '''+optimization+''')
+  endif()
+endforeach()
+unset(_ppc_const_target)
+unset(_ppc_const_kind)
+'''
+
+
+def mirror(source, destination, root, omitted, excluded, copy_rest):
+    """Create real directories; only unselected C sources/headers become links."""
+    for path in sorted(source.iterdir()):
+        relative = path.relative_to(root).as_posix()
+        if (path.name in ('.git', '.hg', '.svn', 'CMakeFiles', 'CMakeCache.txt') or
+                path.resolve() in omitted or any(fnmatch.fnmatchcase(relative, p) for p in excluded)):
+            continue
+        target = destination/path.name
+        if path.is_dir():
+            if path.is_symlink():
+                raise ValueError('directory symlinks require an explicit exclusion: '+str(path))
+            if (path/'CMakeCache.txt').is_file():
+                continue
+            target.mkdir(exist_ok=True)
+            mirror(path, target, root, omitted, excluded, copy_rest)
+        elif not target.exists():
+            if not path.is_file():
+                raise ValueError('expected an ordinary project file: '+str(path))
+            if not copy_rest and path.suffix in ('.c', '.ppc', '.h', '.pph'):
+                target.symlink_to(path.resolve())
+            else:
+                shutil.copy2(path, target)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('files', nargs='*', help='files/globs for ppc-const, relative to the current directory')
+    parser.add_argument('--files-from', type=Path, help='text list for ppc-const, relative to the list itself')
+    parser.add_argument('--project', required=True, type=Path, help='directory with the original CMakeLists.txt')
+    parser.add_argument('--root', type=Path, help='common tree root when the project uses ../ paths; default: --project')
+    parser.add_argument('--out', required=True, type=Path, help='new or empty destination for the prepared tree')
+    parser.add_argument('--target', action='append', default=[], help='enable closed-program for this executable/object target (repeatable)')
+    parser.add_argument('--optimization', choices=list('0123sz'), default='2', help='closed executable optimization; default: 2')
+    parser.add_argument('--copy-rest', action='store_true', help='copy unselected sources/headers instead of linking them')
+    parser.add_argument('--exclude', action='append', default=[], help='omit an unselected relative path/glob (repeatable)')
+    args = parser.parse_args()
+    try:
+        project = args.project.resolve()
+        root = args.root.resolve() if args.root else project
+        relative_project = project.relative_to(root)
+        output = args.out.absolute()
+        if not (project/'CMakeLists.txt').is_file():
+            raise ValueError('--project must contain CMakeLists.txt')
+        if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
+            raise ValueError('destination must be new or empty: '+str(output))
+        if any(not re.fullmatch(r'[A-Za-z0-9_.+-]+', name) for name in args.target):
+            raise ValueError('--target requires an ordinary CMake target name')
+        here = Path(__file__).resolve().parent
+        tool = here/'ppc-const'
+        modules = [here.parent/'cmake/PpchibiccClosedProgram.cmake',
+                   here.parent/'share/ppchibicc/PpchibiccClosedProgram.cmake']
+        module = next((path for path in modules if path.is_file()), None)
+        if args.target and module is None:
+            raise ValueError('PpchibiccClosedProgram.cmake was not found beside this installation')
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.ppc-const-cmake-', dir=output.parent) as temporary:
+            staged = Path(temporary)/'project'
+            command = [sys.executable, str(tool), *args.files, '--root', str(root), '--out', str(staged)]
+            if args.files_from:
+                command += ['--files-from', str(args.files_from.resolve())]
+            result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if result.returncode:
+                raise ValueError(result.stderr.strip() or result.stdout.strip())
+            mirror(root, staged, root, {output.resolve(), Path(temporary).resolve()}, args.exclude, args.copy_rest)
+            cmake = staged/relative_project/'CMakeLists.txt'
+            if not cmake.is_file():
+                raise ValueError('the project CMakeLists.txt was excluded')
+            # The copied CMake file is editable without touching the original.
+            if args.target:
+                cmake.chmod(cmake.stat().st_mode | 0o200)
+                with cmake.open('a', encoding='utf-8') as stream:
+                    stream.write(closed_options(args.target, args.optimization, module))
+            if output.exists():
+                output.rmdir()
+            staged.rename(output)
+        prepared = output/relative_project
+        compilers = [here/'ppchibicc', here.parent/'bin/ppchibicc']
+        compiler = next((str(path) for path in compilers if path.is_file()), 'ppchibicc')
+        print('Prepared CMake project: '+str(prepared))
+        print('Unselected sources: '+('copies' if args.copy_rest else 'links to the original project'))
+        print(shlex.join(['cmake', '-S', str(prepared), '-B', str(output/'build'),
+                          '-DCMAKE_C_COMPILER='+compiler]))
+        print(shlex.join(['cmake', '--build', str(output/'build'), '--parallel']))
+        return 0
+    except (OSError, UnicodeError, ValueError) as error:
+        print('ppc-const-cmake: '+str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

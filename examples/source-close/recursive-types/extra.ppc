@@ -1,0 +1,37 @@
+#include "types.pph"
+
+Value + { Owner owner; Link *link; NodePtr pointer; };
+
+static int sum_tree(NodePtr node) {
+  if (!node) return 0;
+  return node->value + sum_tree(node->child[0]) + sum_tree(node->child[1]);
+}
+
+int measure<Value *value>(void) { return -1; }
+int measure<Value.tree *value>(void) {
+  return sum_tree(&value->tree) + sum_tree(value->root);
+}
+int measure<Value.owner *value>(void) {
+  return value->owner.bias + value->owner.first->value;
+}
+int measure<Value.link *value>(void) {
+  return value->link->value + value->link->owner->bias;
+}
+int measure<Value.pointer *value>(void) { return sum_tree(value->pointer); }
+
+int from_extra(void) {
+  Owner owner = {10, 0};
+  Link link = {7, &owner, 0};
+  owner.first = &link;
+  Value.owner owned;
+  owned.root = 0;
+  owned.owner = owner;
+  Value.link linked;
+  linked.root = 0;
+  linked.link = &link;
+  Node leaf = {4, {0, 0}};
+  Value.pointer pointer;
+  pointer.root = 0;
+  pointer.pointer = &leaf;
+  return measure<&owned>() + measure<&linked>() + measure<&pointer>();
+}

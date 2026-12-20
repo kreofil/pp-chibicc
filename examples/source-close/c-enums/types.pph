@@ -1,0 +1,19 @@
+#ifndef C_ENUM_TYPES
+#define C_ENUM_TYPES
+enum { BASE_TOKEN = 10 };
+typedef enum TokenKind {
+  TOKEN_END = 0,
+  TOKEN_INTEGER = BASE_TOKEN,
+  TOKEN_INTEGER_ALIAS = TOKEN_INTEGER,
+  TOKEN_NAME,
+  TOKEN_ERROR = -1,
+} TokenKind;
+typedef enum { STATUS_OK, STATUS_EMPTY, STATUS_BAD = -3 } Status;
+typedef TokenKind KindAlias;
+typedef struct Node Node;
+struct Node { TokenKind kind; Node *next; };
+
+typedef struct Value { Status status; } case { TokenKind kind; } Value;
+int code<Value *value>(void) = 0;
+int from_extra(void);
+#endif

@@ -2650,6 +2650,7 @@ static bool is_const_expr(Node *node) {
   case ND_SUB:
   case ND_MUL:
   case ND_DIV:
+  case ND_MOD:
   case ND_BITAND:
   case ND_BITOR:
   case ND_BITXOR:
@@ -2659,9 +2660,14 @@ static bool is_const_expr(Node *node) {
   case ND_NE:
   case ND_LT:
   case ND_LE:
-  case ND_LOGAND:
-  case ND_LOGOR:
     return is_const_expr(node->lhs) && is_const_expr(node->rhs);
+  case ND_LOGAND:
+  case ND_LOGOR: {
+    if (!is_const_expr(node->lhs))
+      return false;
+    bool skip = node->kind == ND_LOGAND ? !eval_truth(node->lhs) : eval_truth(node->lhs);
+    return skip || is_const_expr(node->rhs);
+  }
   case ND_COND:
     if (!is_const_expr(node->cond))
       return false;
@@ -3484,6 +3490,7 @@ static void ppc_spec_members(Token **rest, Token *tok, Type *ty, bool pointers_o
       mem->name = mem->ty->name;
       mem->idx = idx++;
       mem->align = attr.align ? attr.align : mem->ty->align;
+      mem->ppc_deferred_align = !attr.align && mem->ty->size < 0;
 
       if (consume(&tok, tok, ":")) {
         bitfield_width(&tok, tok, mem, &attr);
@@ -3986,6 +3993,12 @@ static Type *ppc_direct_specialization_type(Type *base, Token *name) {
   Member *spec = find_ppc_spec(base, name);
   if (!spec)
     return NULL;
+
+  complete_type(spec->ty);
+  if (spec->ty->size < 0)
+    error_tok(name, "PPC specialization requires a complete payload type at its use");
+  if (spec->ppc_deferred_align)
+    spec->align = spec->ty->align;
 
   if (spec->ppc_ty)
     return spec->ppc_ty;
@@ -6407,9 +6420,8 @@ PpcDispatchInfo *ppc_dispatch_info(void) {
     for (int i = 0; i < family->ppc_param_count; i++)
       if (!family->base_tys[i]->is_ppc_const_generalization)
         tail->all_closed = false;
-    if (!tail->all_closed)
-      continue;
     tail->table = family->table_var;
+    tail->fallback = family->default_fn;
     tail->function_ty = ppc_generic_func_type(family);
     tail->bases = family->base_tys;
     tail->arity = family->ppc_param_count;

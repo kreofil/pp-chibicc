@@ -27,18 +27,25 @@ intermediate results are written to `build`, and the successful user-facing
 compiler is copied to `bin/ppchibicc`.
 
 ```sh
-git clone https://github.com/kreofil/pp-chibicc.git
+git clone --branch main https://github.com/kreofil/pp-chibicc.git
 cd pp-chibicc
-mkdir build
-cd build
-cmake ..
-make -j
+cmake -S . -B build
+cmake --build build --parallel
 ```
 
-After a successful build, invoke the compiler as:
+To update an existing checkout, run these commands from the repository root:
 
 ```sh
-../bin/ppchibicc main.c -o main
+git switch main
+git pull --ff-only
+cmake -S . -B build
+cmake --build build --parallel
+```
+
+After a successful build, invoke the compiler from the repository root:
+
+```sh
+bin/ppchibicc main.c -o main
 ```
 
 The compiler automatically finds the project headers in the adjacent
@@ -55,10 +62,12 @@ You can then compile a program directly:
 ppchibicc main.c -o main
 ```
 
-Another CMake project can select it with:
+Another CMake project selects the compiler before `project()`:
 
 ```cmake
-set(CMAKE_C_COMPILER ppchibicc)
+cmake_minimum_required(VERSION 3.16)
+set(CMAKE_C_COMPILER ppchibicc CACHE FILEPATH "C compiler")
+project(my_program LANGUAGES C)
 ```
 
 The compiler recognizes `.c` and `.ppc` sources. Include `.h` and `.pph`
@@ -79,6 +88,38 @@ set_source_files_properties(
     LANGUAGE C
 )
 ```
+
+## Preparing const sources and closed LLVM builds
+
+Ordinary builds register PPC handlers at program startup.
+[Closed LLVM builds](docs/llvm-closed-compiler-ru.md) use `--closed-program`
+to link all explicitly supplied user IR modules after separate compilation and
+freeze fully resolved dispatch tables whose polymorphic parameter types are all
+closed. This option does not turn open source generalizations into const ones.
+
+The compact [ppc-const source transformer](docs/ppc-const-ru.md) copies only
+explicitly listed implementation/header files into a separate directory and
+collects PPC specializations into const headers. Lists use one path per line;
+both lists and command-line arguments accept glob patterns such as `*.h`,
+`../*.ppc` and `src/**/*.ppc`.
+Generated headers import payload types from the explicitly selected type headers
+using relative includes, retaining dependencies previously local to extensions.
+The original project, include directives and specialization text are preserved;
+no preprocessor, type evaluator, JSON reports or generated build files are used.
+Relative directories and short header names are retained. Const unions omit
+sizeof so the compiler chooses their compact size/alignment.
+The [small example](examples/ppc-const) supplies a CMake build combining copied
+PPC units with an unmodified C source/header from the original project.
+The separate [ppc-const-cmake](docs/ppc-const-cmake-ru.md) command prepares a
+one-time edition of an existing relative-path CMake project. It reuses the
+original build descriptions, links unselected C sources/headers (or copies
+them with `--copy-rest`) and can enable closed-program mode for named targets.
+It adds no automatic source transformation or rebuild watcher.
+
+Cyclic named case payloads use forward declarations while their full
+definitions stay in their original headers. Both compact commands are installed
+alongside the compiler. Closed CMake reports stay in the build directory as
+`<target>.closed.json`, including when the executable is placed in `bin`.
 
 ## Verification and cleanup
 
