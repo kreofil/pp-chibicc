@@ -3,6 +3,13 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
+The English/Russian README guides now describe the main-branch update workflow,
+compact const-source preparation and closed LLVM builds. The language manual
+links those separate stages and states that --closed-program does not convert
+open source generalizations into const declarations. CMake compiler selection
+is documented before project(); report paths and recursive case payload limits
+are linked to the current guides.
+
 CMake closed-program reports now default to the current binary directory as
 <target>.closed.json, independent of RUNTIME_OUTPUT_DIRECTORY. Multi-config
 generators use <target>.<config>.closed.json. Explicit REPORT paths still take
@@ -70,13 +77,13 @@ The separate seven-case test-ppc-const-cmake suite covers native/closed CMake/CT
 relative layouts, links/copies, source preservation after builds, nested output,
 installation/relocation and protected failures. It joins test-all and LLVM CI.
 
-The independent POSIX terminal/plain-C interface support is also available in
-this branch, without the experimental static-state/open-registry pipeline.
+The independent POSIX terminal/plain-C interface support is available without
+the experimental static-state/open-registry pipeline.
 Known runtime APIs now include tcgetattr, tcsetattr, select and system. Other
 ordinary C functions/data can be declared explicitly with repeatable link-stage
 --closed-c-function=NAME / --closed-c-data=NAME, or CMake C_FUNCTIONS / C_DATA
 on the final executable. Such declarations assert absence of PPC registration;
-they do not define symbols or add native libraries. This branch still accepts
+they do not define symbols or add native libraries. This mode accepts
 the system C runtime and -lm, not arbitrary native objects/archive inputs.
 The helper accepts --c-function/--c-data and records both declared external_c
 and actually referenced audit.external_c_symbols in the manifest/hash. Invalid,
