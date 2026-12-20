@@ -40,8 +40,6 @@ one-time edition of an existing relative-path CMake project. It reuses the
 original build descriptions, links unselected C sources/headers (or copies
 them with `--copy-rest`) and can enable closed-program mode for named targets.
 It adds no automatic source transformation or rebuild watcher.
-The previous full implementation is preserved as [ppc-const-old](docs/ppc-const-old-ru.md)
-with its optional test-ppc-const-old target.
 
 The project uses an out-of-source CMake build. Compiler sources stay in `src`,
 intermediate results are written to `build`, and the successful user-facing

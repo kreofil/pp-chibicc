@@ -3,6 +3,17 @@
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
 
+CMake closed-program reports now default to the current binary directory as
+<target>.closed.json, independent of RUNTIME_OUTPUT_DIRECTORY. Multi-config
+generators use <target>.<config>.closed.json. Explicit REPORT paths still take
+precedence; both defaults and overrides pass --closed-report to the compiler
+and participate in clean. Direct command-line compiler defaults are unchanged.
+The CMake preparation regression builds the executable in a separate bin
+directory, checks the report stays in build, and verifies clean removes it.
+The archived source transformer, its optional 116-case suite and manual have
+been removed from the repository and installation. Only the compact ppc-const
+and ppc-const-cmake commands are maintained; installation tests cover this set.
+
 The compact ppc-const transformer now resolves cyclic named case payloads
 through forward declarations instead of moving their definitions. This also
 handles a payload that is itself a closed case family containing the original
@@ -129,11 +140,7 @@ regression verifies automatic imports
 of named/anonymous payload records, aliases and pointer types when extension
 headers include the family first. test-ppc-const joins test-all and LLVM CI.
 
-The previous implementation is preserved unchanged in tools/ppc-const-old with
-its JSON project format, preprocessor/type graph/evaluator and ownership checks.
-Its documentation and 116-test optional target are retained as
-ppc-const-old-ru.md and test-ppc-const-old. Both executables are installed.
-The compiler implementation and registration ABI are unchanged by this rewrite;
+The source transformer leaves the runtime registration ABI unchanged;
 const-union value layouts can shrink and require rebuilding affected modules.
 
 Standard #line handling now isolates operand preprocessing from outer #if

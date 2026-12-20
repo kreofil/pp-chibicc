@@ -45,13 +45,13 @@ class ProjectTests(unittest.TestCase):
                    '--files-from', self.listing, '--out', self.output,
                    *extra, expected=expected, env=env)
 
-    def build(self, project=None, compiler=None):
+    def build(self, project=None, compiler=None, executable=None):
         build = self.root/'build'
         run(options.cmake, '-S', project or self.output, '-B', build,
             '-DCMAKE_C_COMPILER='+str(compiler or options.compiler))
         run(options.cmake, '--build', build)
         run(Path(options.cmake).with_name('ctest'), '--test-dir', build, '--output-on-failure')
-        self.assertIn('size=24 align=8', run(build/'ppc-const-example').stdout)
+        self.assertIn('size=24 align=8', run(executable or build/'ppc-const-example').stdout)
         return build
 
     def test_original_cmake_sources_data_and_header_links(self):
@@ -86,19 +86,25 @@ class ProjectTests(unittest.TestCase):
         text = cmake.read_text().replace('add_executable(ppc-const-example ${sources})',
             'add_library(impl OBJECT src/extra.ppc common/scale.c)\n'
             'add_executable(ppc-const-example src/main.ppc $<TARGET_OBJECTS:impl>)')
+        text += '\nset_target_properties(ppc-const-example PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/../bin")\n'
         cmake.write_text(text)
         cmake.chmod(0o444)
         before = cmake.read_bytes()
         self.prepare('--target', 'impl', '--target', 'ppc-const-example', '--optimization', '2')
         self.assertEqual(before, cmake.read_bytes())
         self.assertEqual(0o444, cmake.stat().st_mode & 0o777)
-        build = self.build()
-        report = json.loads((build/'ppc-const-example.closed.json').read_text())
+        executable = self.root/'bin/ppc-const-example'
+        build = self.build(executable=executable)
+        report_path = build/'ppc-const-example.closed.json'
+        report = json.loads(report_path.read_text())
+        self.assertFalse(Path(str(executable)+'.closed.json').exists())
         self.assertTrue(report['optimization_applied'])
         self.assertTrue(report['selected_families'])
         obj = next((build/'CMakeFiles/impl.dir').rglob('extra.ppc.o'))
         self.assertTrue(obj.read_text().startswith('; ppchibicc closed-program object v1'))
         self.assertNotIn('add_custom_command', (self.output/'CMakeLists.txt').read_text())
+        run(options.cmake, '--build', build, '--target', 'clean')
+        self.assertFalse(report_path.exists())
 
     def test_copy_rest_is_independent_of_the_original(self):
         self.prepare('--copy-rest')

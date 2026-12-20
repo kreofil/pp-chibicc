@@ -450,7 +450,7 @@ long other(void) { return sizeof(Figure.decor); }
         run(options.cmake, '--build', build, env=env)
         self.assertIn('size=24 align=8', run(build/'ppc-const-example').stdout)
 
-    def test_installation_and_archived_utility(self):
+    def test_installation(self):
         if not options.build_dir:
             self.skipTest('installation is checked through CMake')
         prefix = self.root/'installed'
@@ -458,10 +458,7 @@ long other(void) { return sizeof(Figure.decor); }
         source = self.source('installed.ppc', 'struct Installed {} enum { one };\n')
         run(prefix/'bin/ppc-const', source, '--out', self.output)
         self.assertTrue((self.output/'ppc-const-Installed.pph').is_file())
-        old_output = self.root/'old-output'
-        run(prefix/'bin/ppc-const-old', source, '--out', old_output,
-            '--compiler', prefix/'bin/ppchibicc', '--prepare')
-        self.assertTrue((old_output/'report.json').is_file())
+        self.assertFalse((prefix/'bin/ppc-const-old').exists())
 
 
 if __name__ == '__main__':
